@@ -116,7 +116,6 @@ class ArmDroneCommunicationEnvCfg(DirectRLEnvCfg):
         actuators={
             "arm": ImplicitActuatorCfg(
                 joint_names_expr=[".*"],
-                velocity_limit=100.0,
                 effort_limit=87.0,
                 stiffness=800.0,
                 damping=40.0,
@@ -160,15 +159,15 @@ class ArmDroneCommunicationEnvCfg(DirectRLEnvCfg):
     # upper_wind_scale = 0.0 
 
     # Environmental disturbances
-    enable_wind = False
+    enable_wind = True
 
-    # Steady wind force range [N]
-    lower_wind_scale = 0.1
-    upper_wind_scale = 0.2
+    # # Steady wind force range [N]
+    # lower_wind_scale = 0.1
+    # upper_wind_scale = 0.2
 
-    # # wind scale for medium wind
-    # lower_wind_scale = 0.3
-    # upper_wind_scale = 0.45 
+    # wind scale for medium wind
+    lower_wind_scale = 0.3
+    upper_wind_scale = 0.45 
 
     # # # wind scale for strong wind
     # lower_wind_scale = 0.5
