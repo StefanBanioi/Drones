@@ -22,7 +22,7 @@ from isaaclab.utils.assets import ISAACLAB_NUCLEUS_DIR
 @configclass
 class ArmDroneCommunicationEnvCfg(DirectRLEnvCfg):
     
-    episode_length_s = 4 # second
+    episode_length_s = 8 # second
     decimation = 2  #(120Hz simulation, 60Hz inputs)
     action_space = 10 # this means we have 10 actions output. (for the drone 4 + the arm 6)
     observation_space = 27 # this means we have 27 observations (for the drone 12 + the arm 12 + 3 for the wind)

@@ -118,7 +118,43 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
         # Get specific body indices
         # self._body_id = self._DroneRobot.find_bodies("MainBody")[0]
         self._body_id = self._DroneRobot.find_bodies("body")[0]
+        
+        # Physically consistent scaling of the Crazyflie
+        scale_factor = 3.0
+
+        physx_view = self._DroneRobot.root_physx_view
+
+        masses = physx_view.get_masses().clone()
+        inertias = physx_view.get_inertias().clone()
+
+        masses *= scale_factor ** 3
+        inertias *= scale_factor ** 5
+
+        env_indices = torch.arange(
+            self.num_envs,
+            dtype=torch.int32,
+            device="cpu"
+        )
+
+        physx_view.set_masses(masses, env_indices)
+        physx_view.set_inertias(inertias, env_indices)
+        
         self._robot_mass = (self._DroneRobot.root_physx_view.get_masses()[0].sum()) 
+        
+        print("[PHYSICS] Drone total mass:", self._robot_mass.item(), "kg")
+
+        print(
+            "[PHYSICS] Body masses:",
+            self._DroneRobot.root_physx_view.get_masses()[0]
+        )
+
+        print(
+            "[PHYSICS] Body inertias:",
+            self._DroneRobot.root_physx_view.get_inertias()[0]
+        )
+
+        print("[PHYSICS] Body names:", self._DroneRobot.body_names)
+                
         self._gravity_magnitude = torch.tensor(self.sim.cfg.gravity, device=self.device).norm()
         self._robot_weight = (self._robot_mass * self._gravity_magnitude).item()
 
@@ -162,9 +198,9 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
         max_moment = 0.8 * self._robot_weight   # ≈ 23 N·m if mass ≈ 3kg
         self._moment = torch.clamp(self._moment, -max_moment, max_moment)
 
-        # TEMP sanity injection: add a small roll torque at the very start to check if body rotates
-        if self._step_count < 50:
-            self._moment[:, 0, 0] += 0.5  # 0.5 N·m roll kick for debugging
+        # # TEMP sanity injection: add a small roll torque at the very start to check if body rotates
+        # if self._step_count < 50:
+        #     self._moment[:, 0, 0] += 0.5  # 0.5 N·m roll kick for debugging
 
         # ----------------------------------------------------------------------
         # UR10 joint targets (scaled from actions[4:])
