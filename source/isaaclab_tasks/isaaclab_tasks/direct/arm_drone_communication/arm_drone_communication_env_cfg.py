@@ -66,7 +66,16 @@ class ArmDroneCommunicationEnvCfg(DirectRLEnvCfg):
         # Robots
     thrust_to_weight = 1.9
     moment_scale = 0.8
-
+    # UR10 action ranges relative to the default pose [rad]
+    ur10_action_scale = (
+        1.5708,  # Shoulder pan:  +/- 90 degrees
+        0.7854,  # Shoulder lift: +/- 45 degrees
+        0.7854,  # Elbow:         +/- 45 degrees
+        0.7854,  # Wrist 1:       +/- 45 degrees
+        1.5708,  # Wrist 2:       +/- 90 degrees
+        0.7854,  # Wrist 3:       +/- 45 degrees
+    )
+    
     # Operational flight boundaries [m]
     # Relative to each environment origin
     flight_x_limit = 2.5

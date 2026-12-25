@@ -123,6 +123,36 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
         # Cache the UR10 end-effector body index
         ee_body_ids, _ = self._finalUr10.find_bodies("ee_link")
 
+        # Resolve UR10 joints in the intended action order
+        ur10_joint_names = [
+            "shoulder_pan_joint",
+            "shoulder_lift_joint",
+            "elbow_joint",
+            "wrist_1_joint",
+            "wrist_2_joint",
+            "wrist_3_joint",
+        ]
+
+        self._ur10_joint_ids, _ = self._finalUr10.find_joints(
+            ur10_joint_names,
+            preserve_order=True
+        )
+
+        if len(self._ur10_joint_ids) != 6:
+            raise RuntimeError("Expected six UR10 control joints.")
+
+        self._ur10_action_scale = torch.tensor(
+            self.cfg.ur10_action_scale,
+            dtype=torch.float32,
+            device=self.device
+        )
+
+        print("[CONTROL] UR10 joint order:", [
+            self._finalUr10.joint_names[i]
+            for i in self._ur10_joint_ids
+        ])
+
+
         if len(ee_body_ids) != 1:
             raise RuntimeError(
                 "Expected exactly one UR10 ee_link body."
@@ -243,22 +273,37 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
         # if self._step_count < 50:
         #     self._moment[:, 0, 0] += 0.5  # 0.5 N·m roll kick for debugging
 
-        # ----------------------------------------------------------------------
-        # UR10 joint targets (scaled from actions[4:])
-        # ----------------------------------------------------------------------
-        joint_target_pos = self._actions[:, 4:] * torch.tensor(
-            [
-                1.5708,   # shoulder_pan_joint: 90°
-                -0.7854,  # shoulder_lift_joint: -45°
-                -0.7854,  # elbow_joint: -45°
-                0.0000,   # wrist_1_joint
-                1.5708,   # wrist_2_joint: 90°
-                0.0000    # wrist_3_joint
-            ],
-            device=self.device
-        )
-        self._finalUr10.set_joint_position_target(joint_target_pos)
+        # ==========================================================
+        # UR10 joint position control
+        # ==========================================================
 
+        # Default joint configuration
+        default_joint_pos = self._finalUr10.data.default_joint_pos[
+            :, self._ur10_joint_ids
+        ]
+
+        # Map normalized actions to offsets from the default pose
+        joint_target_pos = (
+            default_joint_pos
+            + self._actions[:, 4:] * self._ur10_action_scale
+        )
+
+        # Respect articulation soft joint position limits
+        joint_limits = self._finalUr10.data.soft_joint_pos_limits[
+            :, self._ur10_joint_ids, :
+        ]
+
+        joint_target_pos = torch.clamp(
+            joint_target_pos,
+            min=joint_limits[..., 0],
+            max=joint_limits[..., 1]
+        )
+
+        # Apply joint position targets
+        self._finalUr10.set_joint_position_target(
+            joint_target_pos,
+            joint_ids=self._ur10_joint_ids
+        )
         
     def _apply_action(self):
 
@@ -870,7 +915,12 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
         self._finalUr10.write_root_pose_to_sim(default_root_state[:, :7], env_ids)
         self._finalUr10.write_root_velocity_to_sim(default_root_state[:, 7:], env_ids)
         self._finalUr10.write_joint_state_to_sim(joint_pos, joint_vel, None, env_ids)
-
+        # Synchronize actuator targets with the reset joint pose
+        self._finalUr10.set_joint_position_target(
+            joint_pos,
+            env_ids=env_ids
+        )
+        
     def _set_debug_vis_impl(self, debug_vis: bool):
             # create markers if necessary for the first tome
             if debug_vis:
