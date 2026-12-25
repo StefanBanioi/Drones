@@ -22,6 +22,7 @@ from isaaclab.markers import VisualizationMarkers, VisualizationMarkersCfg
 from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR, ISAACLAB_NUCLEUS_DIR
 from isaaclab.sim import UsdFileCfg, PreviewSurfaceCfg
 from isaaclab.utils.math import quat_from_angle_axis
+from isaaclab.utils.math import quat_apply_inverse
 
 
 
@@ -118,9 +119,28 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
         # Get specific body indices
         # self._body_id = self._DroneRobot.find_bodies("MainBody")[0]
         self._body_id = self._DroneRobot.find_bodies("body")[0]
+
+        # Cache the UR10 end-effector body index
+        ee_body_ids, _ = self._finalUr10.find_bodies("ee_link")
+
+        if len(ee_body_ids) != 1:
+            raise RuntimeError(
+                "Expected exactly one UR10 ee_link body."
+            )
+
+        self._ee_body_id = ee_body_ids[0]
         
         # Physically consistent scaling of the Crazyflie
-        scale_factor = 3.0
+        # Physically consistent scaling of the Crazyflie
+        scale = self._DroneRobot.cfg.spawn.scale
+        scale_factor = 1.0 if scale is None else float(scale[0])
+
+        # Ensure uniform geometric scaling
+        if scale is not None:
+            if not all(abs(axis - scale_factor) < 1e-6 for axis in scale):
+                raise ValueError("Drone scaling must be uniform.")
+
+        print(f"[PHYSICS] Drone scale factor: {scale_factor}")
 
         physx_view = self._DroneRobot.root_physx_view
 
@@ -129,6 +149,27 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
 
         masses *= scale_factor ** 3
         inertias *= scale_factor ** 5
+
+        # Verify centre-of-mass offsets
+        print(
+            "[PHYSICS] Body COM poses:",
+            self._DroneRobot.root_physx_view.get_coms()[0]
+        )
+
+        # Verify relative body positions
+        body_positions = self._DroneRobot.data.body_pos_w[0]
+
+        relative_positions = body_positions - body_positions[0]
+
+        print(
+            "[PHYSICS] Relative body positions:",
+            relative_positions
+        )
+
+        print(
+            "[PHYSICS] Distance from main body:",
+            torch.linalg.vector_norm(relative_positions, dim=-1)
+        )
 
         env_indices = torch.arange(
             self.num_envs,
@@ -192,11 +233,11 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
         thrust_cmd = torch.clamp(thrust_cmd, 0.0, 2.5 * self._robot_weight)
         self._thrust[:, 0, 2] = thrust_cmd
 
-        # Scale angular moments (actions[1:4] are roll/pitch/yaw)
-        self._moment[:, 0, :] = self.cfg.moment_scale * self._actions[:, 1:4]
-        # Clamp torques to something reasonable for ~3kg craft
-        max_moment = 0.8 * self._robot_weight   # ≈ 23 N·m if mass ≈ 3kg
-        self._moment = torch.clamp(self._moment, -max_moment, max_moment)
+        # Map normalized actions to body-frame torques [N·m].
+        # Actions are already clamped to [-1, 1].
+        self._moment[:, 0, :] = (
+            self.cfg.moment_scale * self._actions[:, 1:4]
+        )
 
         # # TEMP sanity injection: add a small roll torque at the very start to check if body rotates
         # if self._step_count < 50:
@@ -218,89 +259,170 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
         )
         self._finalUr10.set_joint_position_target(joint_target_pos)
 
-        # ----------------------------------------------------------------------
-        # Update drone goal position (UR10 ee_link)
-        # ----------------------------------------------------------------------
-        ee_indices = self._finalUr10.find_bodies("ee_link")
-        if len(ee_indices) == 0:
-            raise RuntimeError("Could not find 'ee_link' on UR10!")
-
-        ee_pos = self._finalUr10.data.body_pos_w[:, ee_indices[0], :]  # [num_envs, 3]
-        self._desired_pos_w = ee_pos.squeeze(1)  # dynamic goal position
-
+        
     def _apply_action(self):
 
-        dt = self.step_dt
-        self.wind_timer -= dt
-        self.wind_cooldown -= dt
+        # Physics timestep, not policy timestep
+        dt = self.cfg.sim.dt
 
-        # === Persistent wind ===
-        self.wind_timer -= dt
-        self.wind_cooldown -= dt
+        if self.cfg.enable_wind:
 
-        # Update base wind if needed
-        needs_new_wind = (self.wind_timer <= 0) & (self.wind_cooldown <= 0)
-        if needs_new_wind.any():
-            new_dirs = torch.nn.functional.normalize(torch.randn((self.num_envs, 2), device=self.device), dim=1)
-            new_strengths = torch.empty(self.num_envs, device=self.device).uniform_(
-                self.cfg.lower_wind_scale, self.cfg.upper_wind_scale)
+            # ==========================================================
+            # Persistent wind
+            # ==========================================================
 
-            self.wind_direction[needs_new_wind] = new_dirs[needs_new_wind]
-            self.wind_strength[needs_new_wind] = new_strengths[needs_new_wind]
+            self.wind_timer -= dt
+            self.wind_cooldown -= dt
 
-            self.wind_timer[needs_new_wind] = torch.randint(50, 150, (needs_new_wind.sum(),), device=self.device) * dt  # ~0.5–1.5s wind duration
-            self.wind_cooldown[needs_new_wind] = torch.randint(100, 300, (needs_new_wind.sum(),), device=self.device) * dt # ~1–3s pause before update
-
-        # Update steady wind force
-        self.wind_force[:, 0, 0] = self.wind_direction[:, 0] * self.wind_strength
-        self.wind_force[:, 0, 1] = self.wind_direction[:, 1] * self.wind_strength
-        self.wind_force[:, 0, 2] = 0.0
-
-        # === Gusts ===
-        self.wind_gust_timer -= dt
-        self.wind_gust_cooldown -= dt
-
-        # End gusts
-        gust_end = self.wind_gust_timer <= 0
-        self.active_wind_force[gust_end] = 0.0
-
-        # Trigger new gusts
-        can_gust = self.wind_gust_cooldown <= 0
-        start_gust = torch.rand(self.num_envs, device=self.device) < 0.02
-        trigger_gust = can_gust & start_gust
-
-        
-        not_magnetized = ~self._magnet_active
-        if not_magnetized.any():
-            env_ids = torch.nonzero(not_magnetized, as_tuple=False).squeeze(-1)
-            if trigger_gust.any():
-                gust_dirs = torch.nn.functional.normalize(torch.randn_like(self.active_wind_force), dim=-1)
-                gust_mags = torch.empty((self.num_envs, 1, 1), device=self.device).uniform_(0.1, 0.3)  # stronger range
-                self.active_wind_force[trigger_gust] = gust_dirs[trigger_gust] * gust_mags[trigger_gust]
-                self.wind_gust_timer[trigger_gust] = torch.randint(15, 40, (trigger_gust.sum(),), device=self.device) * dt  # ~0.15–0.4s gust
-                self.wind_gust_cooldown[trigger_gust] = torch.randint(100, 300, (trigger_gust.sum(),), device=self.device) * dt  # ~1–3s before next gust   
-            
-            combined_wind_force = self.wind_force[env_ids] + self.active_wind_force[env_ids]  # shape: [num_envs, 1, 3]
-            combined_forces = self._thrust + combined_wind_force
-            combined_torques = self._moment
-
-
-
-            # Apply combined force and torque to the drone
-            self._DroneRobot.set_external_force_and_torque(
-                forces=combined_forces,
-                torques=combined_torques,
-                body_ids=self._body_id
+            needs_new_wind = (
+                (self.wind_timer <= 0)
+                & (self.wind_cooldown <= 0)
             )
-       
 
-        # If magnet is active, override position/force to simulate attachment
-        magnetized = self._winning_condition  # shape: [num_envs]
-        if magnetized.any():
-            attached = torch.nonzero(magnetized).squeeze(-1)  # indices of magnetized drones
-            #print(f"[DEBUG] Magnetized drones: {attached.tolist()}")
+            if needs_new_wind.any():
+
+                num_updates = needs_new_wind.sum().item()
+
+                new_dirs = torch.nn.functional.normalize(
+                    torch.randn(
+                        (num_updates, 2),
+                        device=self.device
+                    ),
+                    dim=1
+                )
+
+                new_strengths = torch.empty(
+                    num_updates,
+                    device=self.device
+                ).uniform_(
+                    self.cfg.lower_wind_scale,
+                    self.cfg.upper_wind_scale
+                )
+
+                self.wind_direction[needs_new_wind] = new_dirs
+                self.wind_strength[needs_new_wind] = new_strengths
+
+                self.wind_timer[needs_new_wind] = torch.empty(
+                    num_updates,
+                    device=self.device
+                ).uniform_(0.5, 1.5)
+
+                self.wind_cooldown[needs_new_wind] = torch.empty(
+                    num_updates,
+                    device=self.device
+                ).uniform_(1.0, 3.0)
+
+            # Steady wind force in world coordinates [N]
+            self.wind_force[:, 0, 0] = (
+                self.wind_direction[:, 0] * self.wind_strength
+            )
+
+            self.wind_force[:, 0, 1] = (
+                self.wind_direction[:, 1] * self.wind_strength
+            )
+
+            self.wind_force[:, 0, 2] = 0.0
+
+            # ==========================================================
+            # Wind gusts
+            # ==========================================================
+
+            self.wind_gust_timer -= dt
+            self.wind_gust_cooldown -= dt
+
+            gust_end = self.wind_gust_timer <= 0
+            self.active_wind_force[gust_end] = 0.0
+
+            can_gust = (
+                (self.wind_gust_cooldown <= 0)
+                & (self.wind_gust_timer <= 0)
+            )
+
+            start_gust = (
+                torch.rand(self.num_envs, device=self.device) < 0.02
+            )
+
+            trigger_gust = can_gust & start_gust
+
+            if trigger_gust.any():
+
+                num_gusts = trigger_gust.sum().item()
+
+                gust_dirs = torch.nn.functional.normalize(
+                    torch.randn(
+                        (num_gusts, 1, 3),
+                        device=self.device
+                    ),
+                    dim=-1
+                )
+
+                gust_mags = torch.empty(
+                    (num_gusts, 1, 1),
+                    device=self.device
+                ).uniform_(0.1, 0.3)
+
+                self.active_wind_force[trigger_gust] = (
+                    gust_dirs * gust_mags
+                )
+
+                self.wind_gust_timer[trigger_gust] = torch.empty(
+                    num_gusts,
+                    device=self.device
+                ).uniform_(0.15, 0.4)
+
+                self.wind_gust_cooldown[trigger_gust] = torch.empty(
+                    num_gusts,
+                    device=self.device
+                ).uniform_(1.0, 3.0)
+
+        else:
+
+            # Disable all environmental wind disturbances
+            self.wind_force.zero_()
+            self.active_wind_force.zero_()
+
+        # ==============================================================
+        # Combine thrust and environmental forces
+        # ==============================================================
+
+        # Total wind force in world coordinates
+        wind_force_w = (
+            self.wind_force + self.active_wind_force
+        ).squeeze(1)
+
+        # Convert world-frame wind into the main body's local frame
+        body_quat_w = self._DroneRobot.data.body_quat_w[
+            :, self._body_id[0], :
+        ]
+
+        wind_force_b = quat_apply_inverse(
+            body_quat_w,
+            wind_force_w
+        ).unsqueeze(1)
+
+        # Both thrust and wind are now in body coordinates
+        combined_forces = self._thrust + wind_force_b
+
+        # Apply forces and torques to all environments
+        self._DroneRobot.set_external_force_and_torque(
+            forces=combined_forces,
+            torques=self._moment,
+            body_ids=self._body_id
+        )
+
+    def _update_end_effector_state(self):
+        """Update the target from the current simulation state."""
+
+        self._desired_pos_w[:] = (
+            self._finalUr10.data.body_pos_w[
+                :, self._ee_body_id, :
+            ]
+        )
 
     def _get_observations(self) -> dict:
+
+        # Synchronize target with current simulation state
+        self._update_end_effector_state()
 
 
         # Get the desired position in world space
@@ -339,17 +461,41 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
         return observations #this step is neccesary as its the model input
 
     def _get_rewards(self) -> torch.Tensor:
-        # Velocity penalties/rewards — from the drone
-        lin_vel = torch.sum(torch.square(self._DroneRobot.data.root_lin_vel_b), dim=1)
-        ang_vel = torch.sum(torch.square(self._DroneRobot.data.root_ang_vel_b), dim=1)
-        drone_pos = self._DroneRobot.data.root_pos_w[:, :3]
-        ee_pos = self._finalUr10.data.body_pos_w[:, self._finalUr10.find_bodies("ee_link")[0], :]
-            # [N, 4] quaternions
+
+        # Synchronize target with current simulation state
+        self._update_end_effector_state()
+
+        # Squared velocity magnitudes
+        lin_vel = torch.sum(
+            torch.square(self._DroneRobot.data.root_lin_vel_b),
+            dim=1
+        )
+
+        ang_vel = torch.sum(
+            torch.square(self._DroneRobot.data.root_ang_vel_b),
+            dim=1
+        )
+
+        # Current drone and end-effector positions
+        drone_pos = self._DroneRobot.data.root_pos_w
+        ee_pos = self._desired_pos_w
+
+        # Current drone and end-effector orientations
         drone_quat = self._DroneRobot.data.root_quat_w
-        ee_quat = self._finalUr10.data.body_quat_w[:, self._finalUr10.find_bodies("ee_link")[0], :]
-        # Distance from drone to robot end-effector (goal)
-        distance_to_goal = torch.linalg.norm(self._desired_pos_w - self._DroneRobot.data.root_pos_w, dim=1)
-        distance_to_goal_mapped = 1 - torch.tanh(distance_to_goal / 0.8)
+
+        ee_quat = self._finalUr10.data.body_quat_w[
+            :, self._ee_body_id, :
+        ]
+
+        # Distance between synchronized positions
+        distance_to_goal = torch.linalg.vector_norm(
+            ee_pos - drone_pos,
+            dim=1
+        )
+
+        distance_to_goal_mapped = (
+            1 - torch.tanh(distance_to_goal / 0.8)
+        )
 
         # --- Smooth landing reward (close + slow) ---
         is_close = distance_to_goal < 0.25
@@ -464,22 +610,11 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
 
         # === Added code today 15/05/2025 ===
 
-        # Get drone positions and environment origins
-        drone_pos = self._DroneRobot.data.root_pos_w[:, :3]
-        env_origins = self._terrain.env_origins  # shape: (num_envs, 3)
+        # Apply failure penalty using the same condition
+        # as episode termination
+        died = self._get_failure_condition()
 
-        # Compute position relative to the environment origin
-        local_pos = drone_pos - env_origins  # (num_envs, 3)
-
-        # Apply local box bounds (e.g., within [-2, 2] in x and y)
-        x_out_of_bounds = torch.logical_or(local_pos[:, 0] < -2.0, local_pos[:, 0] > 2.0)
-        y_out_of_bounds = torch.logical_or(local_pos[:, 1] < -2.0, local_pos[:, 1] > 2.0)
-        died_sideways = torch.logical_or(x_out_of_bounds, y_out_of_bounds)
-        z_out_of_bounds = torch.logical_or(drone_pos[:, 2] < 0.1, drone_pos[:, 2] > 2.0)
-        died = torch.logical_or(z_out_of_bounds, died_sideways)
-
-        # Penalize if the drone is dead
-        died_penalty = died.float() * self.cfg.died_penalty 
+        died_penalty = died.float() * self.cfg.died_penalty
 
         # === End of added code ===
 
@@ -571,29 +706,49 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
         return reward
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
-        time_out = self.episode_length_buf >= self.max_episode_length - 1
 
-        # === Added code today 15/05/2025 ===
-        drone_pos = self._DroneRobot.data.root_pos_w[:, :3]
-        env_origins = self._terrain.env_origins  # shape: (num_envs, 3)
+        # Episode time limit
+        time_out = (
+            self.episode_length_buf >= self.max_episode_length - 1
+        )
 
-        # Compute position relative to the environment origin
-        local_pos = drone_pos - env_origins  # (num_envs, 3)
-
-        # Basically a 4*4*2 box around the origin of the environment
-        # Apply local box bounds (e.g., within [-2, 2] in x and y)
-        x_out_of_bounds = torch.logical_or(local_pos[:, 0] < -2.5, local_pos[:, 0] > 2.5)
-        y_out_of_bounds = torch.logical_or(local_pos[:, 1] < -2.5, local_pos[:, 1] > 2.5)
-        died_sideways = torch.logical_or(x_out_of_bounds, y_out_of_bounds)
-        z_out_of_bounds = torch.logical_or(drone_pos[:, 2] < 0.3, drone_pos[:, 2] > 4.0)
-        died = torch.logical_or(z_out_of_bounds, died_sideways)
-
-        # === End of added code ===
-
-        # Comment this out if you want to use the new died condition
-        # died = torch.logical_or(self._DroneRobot.data.root_pos_w[:, 2] < 0.1, self._DroneRobot.data.root_pos_w[:, 2] > 2.0)
+        # Operational boundary violation
+        died = self._get_failure_condition()
 
         return died, time_out
+
+    def _get_failure_condition(self) -> torch.Tensor:
+        """Determine whether the drone has left its operational volume."""
+
+        # Drone position relative to its environment origin
+        local_pos = (
+            self._DroneRobot.data.root_pos_w
+            - self._terrain.env_origins
+        )
+
+        # Horizontal boundaries
+        x_out_of_bounds = (
+            torch.abs(local_pos[:, 0]) > self.cfg.flight_x_limit
+        )
+
+        y_out_of_bounds = (
+            torch.abs(local_pos[:, 1]) > self.cfg.flight_y_limit
+        )
+
+        # Vertical boundaries
+        z_out_of_bounds = (
+            (local_pos[:, 2] < self.cfg.flight_z_min)
+            | (local_pos[:, 2] > self.cfg.flight_z_max)
+        )
+
+        # Combined failure condition
+        died = (
+            x_out_of_bounds
+            | y_out_of_bounds
+            | z_out_of_bounds
+        )
+
+        return died
 
     def _reset_idx(self, env_ids: torch.Tensor | None):
         if env_ids is None or len(env_ids) == self.num_envs:
@@ -646,11 +801,21 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
         timeout_failed_env_ids = timeout_env_ids[~self._episode_success_flags[timeout_env_ids]]
         self._success_status[timeout_failed_env_ids] = -2
 
-        # Reset the flags so next episode can track success again
+        # Reset capture tracking for the next episode
         self._episode_success_flags[env_ids] = False
+        self._episode_failure_flags[env_ids] = False
         self._winning_condition[env_ids] = False
+        self._magnet_active[env_ids] = False
+        self._magnet_condition_counter[env_ids] = 0
+        # Reset environmental disturbance state
+        self.wind_force[env_ids] = 0.0
+        self.active_wind_force[env_ids] = 0.0
 
+        self.wind_timer[env_ids] = 0.0
+        self.wind_cooldown[env_ids] = 0.0
 
+        self.wind_gust_timer[env_ids] = 0.0
+        self.wind_gust_cooldown[env_ids] = 0.0
         # === Log total success/failure counts ===
         success_count = torch.sum(self._success_status[env_ids] == 1).item()
         magnet_was_success_count = torch.sum(self._success_status[env_ids] == 2).item()

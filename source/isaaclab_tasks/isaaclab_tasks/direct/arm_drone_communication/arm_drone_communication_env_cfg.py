@@ -67,6 +67,13 @@ class ArmDroneCommunicationEnvCfg(DirectRLEnvCfg):
     thrust_to_weight = 1.9
     moment_scale = 0.8
 
+    # Operational flight boundaries [m]
+    # Relative to each environment origin
+    flight_x_limit = 2.5
+    flight_y_limit = 2.5
+    flight_z_min = 0.3
+    flight_z_max = 4.0
+
     UR10_CFG = ArticulationCfg(
         prim_path="/World/envs/env_.*/UR10",
         spawn=sim_utils.UsdFileCfg(
@@ -143,10 +150,12 @@ class ArmDroneCommunicationEnvCfg(DirectRLEnvCfg):
     # lower_wind_scale = 0.0
     # upper_wind_scale = 0.0 
 
-    # wind scale for wind
+    # Environmental disturbances
+    enable_wind = False
+
+    # Steady wind force range [N]
     lower_wind_scale = 0.1
     upper_wind_scale = 0.2
-
 
     # # wind scale for medium wind
     # lower_wind_scale = 0.3
