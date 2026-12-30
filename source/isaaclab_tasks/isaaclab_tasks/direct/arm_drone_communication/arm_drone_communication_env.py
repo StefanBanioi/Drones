@@ -6,6 +6,9 @@
 from __future__ import annotations
 
 import math
+import os
+import shutil
+import sys
 import torch
 from collections.abc import Sequence
 import gymnasium as gym
@@ -76,6 +79,14 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
         self.wind_markers = VisualizationMarkers(self.wind_marker_cfg)
 
         self._step_count = 0
+        # Enable only for play.py by default. Override for custom launchers.
+        play = os.path.basename(sys.argv[0]).lower() == "play.py"
+        self._show_grid = os.getenv("SVS_GRID", "1" if play else "0") == "1"
+        self._grid_interval = 30  # control steps
+        self._grid_limit = 20
+        self._grid_columns = 4
+        if self._show_grid:
+            self._grid_totals = torch.zeros(4, dtype=torch.long, device=self.device)
 
         # add a episode level success tracker 
         self._episode_success_flags = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
@@ -544,7 +555,11 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
 
         # --- Smooth landing reward (close + slow) ---
         is_close = distance_to_goal < 0.25
-        is_slow = lin_vel < 10
+        # Compare velocities at the same link origins used for distance.
+        drone_vel_w = self._DroneRobot.data.root_link_lin_vel_w
+        ee_vel_w = self._finalUr10.data.body_link_lin_vel_w[:, self._ee_body_id, :]
+        relative_speed = torch.linalg.vector_norm(drone_vel_w - ee_vel_w, dim=1)
+        is_slow = relative_speed < self.cfg.smooth_max_relative_speed
         smooth_landing = (is_close & is_slow).float() 
 
         
@@ -567,22 +582,11 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
         aligned_enough = alignment > self.cfg.alignment_threshold          # ~23° alignment cone (arccos(0.92) ≈ 23°)
 
 
-        # Condition for the magnet to catch the drone
-        # magnet_condition_distance = 0.1  # Distance at which the magnet can catch the drone
-        # magnet_condition_max_speed = 5       # Speed at which the magnet can catch the drone
-        # Add magnetic condition (you can tweak thresholds)
-        
-        #magnet_condition = (distance_to_goal < self.cfg.magnet_condition_distance) & (lin_vel < self.cfg.magnet_condition_max_speed) & aligned_enough # ~23° alignment cone
-
-        # --- MAGNET CONDITION RAW --- used to update the magnet condition counter
         magnet_condition_raw = (
             (distance_to_goal < self.cfg.magnet_condition_distance)
-            & (lin_vel < self.cfg.magnet_condition_max_speed)
+            & (relative_speed < self.cfg.magnet_max_relative_speed)
             & aligned_enough
         )
-
-        # --- STORE OLD COUNTER FOR DEBUG ---
-        prev_magnet_counter = self._magnet_condition_counter.clone()
 
         # --- UPDATE MAGNET COUNTER ---
         self._magnet_condition_counter = torch.where(
@@ -590,18 +594,6 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
             self._magnet_condition_counter + 1,
             torch.zeros_like(self._magnet_condition_counter)
         )
-
-        # --- DEBUG PRINT: Show which counters reset ---
-        # if torch.rand(1).item() < 0.01:
-        #     reset_mask = ~magnet_condition_raw
-        #     num_reset = reset_mask.sum().item()
-        #     reset_indices = torch.nonzero(reset_mask).squeeze().tolist()
-
-        #     print(f"[DEBUG] Magnet counters BEFORE update: {prev_magnet_counter}")
-        #     print(f"[DEBUG] Magnet condition raw mask: {magnet_condition_raw}")
-        #     print(f"[DEBUG] Magnet counters AFTER update: {self._magnet_condition_counter}")
-        #     print(f"[DEBUG] Counters reset this step: {num_reset}")
-        #     print(f"[DEBUG] Reset indices (envs): {reset_indices}")
 
         # --- FINAL MAGNET CONDITION ---
         magnet_condition = self._magnet_condition_counter >= self._magnet_required_steps
@@ -663,14 +655,6 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
 
         # === End of added code ===
 
-        # === Added code today 15/05/2025 ===
-        if torch.rand(1).item() < 0.05:
-            print(f"[DEBUG] dist: {distance_to_goal.mean():.3f}, vel: {lin_vel.mean():.3f}, ang_vel: {ang_vel.mean():.3f}")
-            print(f"[DEBUG] drone Z: {self._DroneRobot.data.root_pos_w[:, 2].mean():.3f}")
-            print(f"[DEBUG] ee_link Z: {self._finalUr10.data.body_pos_w[:, self._finalUr10.find_bodies('ee_link')[0], 2].mean():.3f}")
-            print(f"[DEBUG] Orientation reward mean: {orientation_reward.mean():.3f}")
-        # === End of added code ===
-
         # === Wrist joint elevation reward ===
         z_threshold = 1.1  # Minimum height in world Z
 
@@ -712,16 +696,8 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
         # Magnet reward
         #magnet_reward = magnet_condition.float() * self.cfg.magnet_reward * self.step_dt
 
-        # --- Update the success status ---
-
-        # --- Smooth landing reward (close + slow) ---
-        # is_close = distance_to_goal < 0.25
-        # is_slow = lin_vel < 10
-        # Track whether each env has met landing condition (but don't mark it as successful yet)
+        # A smooth approach can occur without a sustained capture.
         self._episode_success_flags |= (is_close & is_slow)
-
-        # track if the magnet condition is met
-        #self._winning_condition |= magnet_condition 
 
         rewards = {
             "lin_vel": lin_vel * self.cfg.lin_vel_reward_scale * self.step_dt,
@@ -748,7 +724,51 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
         for key, value in rewards.items():
             self._episode_sums[key] += value
 
+        if self._show_grid and self._step_count % self._grid_interval == 0:
+            self._print_capture_grid(distance_to_goal, relative_speed, aligned_enough, reward, died)
+
         return reward
+
+    def _print_capture_grid(self, distance, speed, aligned, reward, failed):
+        """Show pre-reset state. Totals include resets through the previous step."""
+        n = min(self.num_envs, self._grid_limit)
+        if not n:
+            return
+        fields = (distance, speed, aligned, self._magnet_condition_counter,
+                  self._winning_condition, reward, failed)
+        rows = torch.stack([x[:n].float() for x in fields], dim=1).cpu().tolist()
+        captured, approach, boundary, timeout = self._grid_totals.tolist()
+        total = captured + approach + boundary + timeout
+        width = shutil.get_terminal_size(fallback=(120, 30)).columns
+        cols = min(n, self._grid_columns, max(1, (width - 2) // 24))
+        required = self._magnet_required_steps
+        cells = []
+        for i, (dist, vel, ok, count, won, score, out) in enumerate(rows):
+            streak = int(count)
+            if out:
+                state = "OUT"
+            elif streak >= required:
+                state = "HELD"
+            elif streak:
+                state = "HOLD"
+            else:
+                state = "FLY"
+            # Star remains visible even if the drone leaves after capture.
+            cells.append((
+                f" {i:02d} {state:<4}{'*' if won else ' '} {min(streak, required):3d}/{required:<3d} ",
+                f" {dist:5.2f}m {vel:5.2f}m/s",
+                f" Align {'Y' if ok else 'N'}  R {score:+7.2f}",
+            ))
+        rule = "+" + ("-" * 23 + "+") * cols
+        lines = [f"[SVS step {self._step_count}] Showing {n}/{self.num_envs}  * captured this episode",
+                 f"Completed {total}  Capture {captured}  Approach {approach}  Out {boundary}  Timeout {timeout}", rule]
+        for start in range(0, n, cols):
+            group = cells[start:start + cols]
+            group += [("", "", "")] * (cols - len(group))
+            for line in zip(*group):
+                lines.append("|" + "|".join(f"{part:<23.23}" for part in line) + "|")
+            lines.append(rule)
+        print("\n" + "\n".join(lines), flush=True)
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
 
@@ -825,26 +845,26 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
         extras["Metrics/final_distance_to_goal"] = final_distance_to_goal.item()
         self.extras["log"].update(extras)
 
-        # === Finalize episode outcome at reset ===
-        # Reset status for selected envs
+        # Record capture independently of any later boundary failure.
+        captured = self._winning_condition[env_ids]
+        failed = self.reset_terminated[env_ids]
+        timed_out = self.reset_time_outs[env_ids]
+        approached = self._episode_success_flags[env_ids]
+        self.extras["log"]["Episode_Success/ever_captured"] = captured.sum().item()
+
+        # Exclusive outcome priority: boundary failure > capture > approach > timeout.
         self._success_status[env_ids] = 0
-
-        # Mark environments that successfully landed during the episode
-        success_env_ids = env_ids[self._episode_success_flags[env_ids]]
-        self._success_status[success_env_ids] = 1
-
-        # Mark environments that got close enough that the magnet condition was met
-        magnet_env_ids = env_ids[self._winning_condition[env_ids]]
-        self._success_status[magnet_env_ids] = 2  # Treat magnet condition as a superior success condition
-
-        # Crashed environments (terminated)
-        crash_env_ids = env_ids[self.reset_terminated[env_ids]]
-        self._success_status[crash_env_ids] = -1
-
-        # Timed out environments that never landed = failure (-2)
-        timeout_env_ids = env_ids[self.reset_time_outs[env_ids]]
-        timeout_failed_env_ids = timeout_env_ids[~self._episode_success_flags[timeout_env_ids]]
-        self._success_status[timeout_failed_env_ids] = -2
+        self._success_status[env_ids[timed_out]] = -2
+        self._success_status[env_ids[approached]] = 1
+        self._success_status[env_ids[captured]] = 2
+        self._success_status[env_ids[failed]] = -1
+        if self._show_grid:
+            # Exclude initial and manual resets, count each completed episode once.
+            finished = failed | timed_out
+            outcome = self._success_status[env_ids]
+            self._grid_totals += torch.stack([
+                ((outcome == code) & finished).sum() for code in (2, 1, -1, -2)
+            ])
 
         # Reset capture tracking for the next episode
         self._episode_success_flags[env_ids] = False
@@ -876,8 +896,6 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
         self._DroneRobot.reset(env_ids)
         # Reset the UR10 arm
         self._finalUr10.reset(env_ids)
-        # Reset the magnet
-        self._winning_condition[env_ids] = False
 
         super()._reset_idx(env_ids)
         if len(env_ids) == self.num_envs:
@@ -957,10 +975,6 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
     def _debug_vis_callback(self, event):
         # update the markers
         self.goal_pos_visualizer.visualize(self._desired_pos_w)
-        # === Existing success/failure print ===
-        status = self._success_status.cpu().numpy()
-        print(f"[STEP {self._step_count}] Success: {(status == 1).sum()} | Magnet Success: {(status == 2).sum()} | Failure: {(status == -1).sum()} | Timeout: {(status == -2).sum()}")
-
         # === Wind arrow visualization ===
         drone_pos = self._DroneRobot.data.root_pos_w[:, :3]
         active_vecs = self.active_wind_force[:, 0, :]  # [N, 3]

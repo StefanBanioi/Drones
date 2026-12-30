@@ -154,12 +154,12 @@ class ArmDroneCommunicationEnvCfg(DirectRLEnvCfg):
                      
 
     
-    # # wind scale for no wind 
-    # lower_wind_scale = 0.0
-    # upper_wind_scale = 0.0 
+    # wind scale for no wind 
+    lower_wind_scale = 0.0
+    upper_wind_scale = 0.0 
 
     # Environmental disturbances
-    enable_wind = True
+    enable_wind = False
 
     # # Steady wind force range [N]
     # lower_wind_scale = 0.1
@@ -231,7 +231,9 @@ class ArmDroneCommunicationEnvCfg(DirectRLEnvCfg):
 
     # Old wind scale for testing with old drone. Triple the conditions for the new bigger drone
     magnet_condition_distance = 0.4      # Distance at which the magnet can catch the drone
-    magnet_condition_max_speed = 15       # Speed at which the magnet can catch the drone
+    # Relative speeds in m/s, preserving the original squared-speed cutoffs.
+    smooth_max_relative_speed = 10.0 ** 0.5
+    magnet_max_relative_speed = 15.0 ** 0.5
     magnet_time_threshold_in_seconds = 1  # Number of seconds the drone must be within the magnet condition to be considered caught
 
     # Conditions for the drone to be considered aligned with the arm's end-effector
