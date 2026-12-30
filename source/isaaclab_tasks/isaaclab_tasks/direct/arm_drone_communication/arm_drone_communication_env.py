@@ -9,126 +9,93 @@ import math
 import os
 import shutil
 import sys
-import torch
-from collections.abc import Sequence
-import gymnasium as gym
+import time
 
 import isaaclab.sim as sim_utils
+import torch
 from isaaclab.assets import Articulation
 from isaaclab.envs import DirectRLEnv
-from isaaclab.sim.spawners.from_files import GroundPlaneCfg, spawn_ground_plane
-from isaaclab.utils.math import sample_uniform
-from isaaclab.utils.math import subtract_frame_transforms
-from isaaclab.markers import VisualizationMarkers
-from isaaclab.utils.math import quat_apply
-from isaaclab.markers import VisualizationMarkers, VisualizationMarkersCfg
-from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR, ISAACLAB_NUCLEUS_DIR
-from isaaclab.sim import UsdFileCfg, PreviewSurfaceCfg
-from isaaclab.utils.math import quat_from_angle_axis
-from isaaclab.utils.math import quat_apply_inverse
+from isaaclab.sensors import ContactSensor, ContactSensorCfg
 
-
-
-from isaaclab.markers import CUBOID_MARKER_CFG  # isort: skip
-
-
-
-from isaaclab.markers import CUBOID_MARKER_CFG  # isort: skip
-
+from . import arm_drone_safety as safety
 from .arm_drone_communication_env_cfg import ArmDroneCommunicationEnvCfg
+from .arm_drone_geometry import arm_chain, collision, inventory, walk
 
 
 class ArmDroneCommunicationEnv(DirectRLEnv):
     cfg: ArmDroneCommunicationEnvCfg
 
-    def __init__(self, cfg: ArmDroneCommunicationEnvCfg, render_mode: str | None = None, **kwargs):
+    def __init__(self, cfg, render_mode=None, **kwargs):
+        self._visuals = None
+        self._snapshot = None
+        self.mode = cfg.safety_mode
+        if self.mode not in ("monitor", "contact", "clearance", "direction", "hybrid", "progress"):
+            raise ValueError(f"Unknown DRONE_CAPTURE_MODE {self.mode}")
+        if cfg.observation_space not in (27, 37) or not 0 < cfg.critical < cfg.recovery_exit < cfg.warning:
+            raise ValueError("Check DRONE_CAPTURE_OBS and clearance settings")
+        if cfg.decimation < 1 or cfg.grid_interval < 1 or cfg.vis_limit < 1:
+            raise ValueError("Invalid sensor or debug interval")
+        cfg.robotDrone = cfg.robotDrone.copy()
+        cfg.robotDrone.spawn.activate_contact_sensors = True
         super().__init__(cfg, render_mode, **kwargs)
-
-        # Adding the wind forces to the drone
-        self.wind_force = torch.zeros((self.num_envs, 1, 3), device=self.device)  # shape: [envs, bodies, vec3]
-        self.wind_timer = torch.zeros(self.num_envs, device=self.device)  # How long current wind lasts
-        self.wind_cooldown = torch.zeros(self.num_envs, device=self.device)  # Delay before wind changes
-        self.wind_direction = torch.nn.functional.normalize(torch.randn(self.num_envs, 2, device=self.device), dim=1)  # XY wind
-        self.wind_strength = torch.empty(self.num_envs, device=self.device).uniform_(self.cfg.lower_wind_scale, self.cfg.upper_wind_scale)  # m/s² force range
-        # For wind gust control
-        self.wind_gust_timer = torch.zeros(self.num_envs, device=self.device)         # seconds remaining of gust
-        self.wind_gust_cooldown = torch.zeros(self.num_envs, device=self.device)      # cooldown before next gust
-        self.active_wind_force = torch.zeros((self.num_envs, 1, 3), device=self.device)  # actual force applied
-
-        self._magnet_active = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device) # Magnetic capture condition active
-        
-        # Magnet condition tracking with the second counter 
-        self._magnet_condition_counter = torch.zeros(self.num_envs, device=self.device, dtype=torch.int32)
-        self._magnet_required_steps = int(self.cfg.magnet_time_threshold_in_seconds / self.step_dt)  # e.g., 3s / 0.05 = 60 steps
-
-        
-        # === Add wind marker config ===
-        self.wind_marker_cfg = VisualizationMarkersCfg(
-            prim_path="/World/Visuals/WindMarkers",
-            markers={
-                "wind_arrow": UsdFileCfg(
-                    usd_path=f"{ISAAC_NUCLEUS_DIR}/Props/UIElements/arrow_x.usd",
-                    #scale=(0.5, 0.1, 0.1),
-                    scale=(0.25, 0.05, 1.5),
-                    # visual_material=PreviewSurfaceCfg(diffuse_color=(0.2, 0.6, 1.0)),
-                    visual_material=PreviewSurfaceCfg(diffuse_color=(0.4, 0.2, 0.8)),
-                )
-            }
-        )
-
-        self.wind_markers = VisualizationMarkers(self.wind_marker_cfg)
-
         self._step_count = 0
-        # Enable only for play.py by default. Override for custom launchers.
-        play = os.path.basename(sys.argv[0]).lower() == "play.py"
-        self._show_grid = os.getenv("SVS_GRID", "1" if play else "0") == "1"
-        self._grid_interval = 30  # control steps
-        self._grid_limit = 20
-        self._grid_columns = 4
-        if self._show_grid:
-            self._grid_totals = torch.zeros(4, dtype=torch.long, device=self.device)
+        self._processed = -1
+        self._pending = None
+        self._play = os.path.basename(sys.argv[0]).lower() == "play.py"
+        self._show_grid = os.getenv("DRONE_CAPTURE_GRID", "1" if self._play else "0") == "1"
+        self._magnet_required_steps = max(1, math.ceil(cfg.magnet_time_threshold_in_seconds / self.step_dt))
+        self._old_steps = math.ceil(1.0 / self.step_dt)
+        print(
+            f"[DroneCapture magnet] d<{cfg.capture_radius}m speed<{cfg.capture_speed}m/s alignment>{cfg.capture_cos} plate_z>{cfg.plate_cos} TOP gap>0 no impact, {self._magnet_required_steps} consecutive steps. v1.1 observation={cfg.strict_input}"
+        )
+        self._stable_steps = max(1, math.ceil(cfg.recovery_stable_s / self.step_dt))
 
-        # add a episode level success tracker 
-        self._episode_success_flags = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
-        # add a winning condition
-        self._winning_condition = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
-        # add a episode level failure tracker
-        self._episode_failure_flags = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
-        
-        # Total thrust and moment applied to the base of the quadcopter
-        self._actions = torch.zeros(self.num_envs, gym.spaces.flatdim(self.single_action_space), device=self.device)
-        self._thrust = torch.zeros(self.num_envs, 1, 3, device=self.device)
-        self._moment = torch.zeros(self.num_envs, 1, 3, device=self.device)
-        # Goal position
-        self._desired_pos_w = torch.zeros(self.num_envs, 3, device=self.device)
+        def zeros(*shape, dtype=torch.float):
+            return torch.zeros((self.num_envs, *shape), device=self.device, dtype=dtype)
 
-        # Logging
-
-        self._episode_sums = {
-            key: torch.zeros(self.num_envs, dtype=torch.float, device=self.device)
-            for key in [
-                "lin_vel",
-                "ang_vel",
-                "distance_to_goal",
-                "smooth_landing",
-                "proximity",
-                "time_shaping",
-                "orientation_reward",
-                "magnet_reward",
-                "alignment_reward",
-                
-                
-                # === Added code today 15/05/2025 ===
-                "died_penalty",
-                # === End of added code ===
-                "wrist_height_reward",
-            ]
+        self._actions = zeros(10)
+        self._thrust, self._moment = zeros(1, 3), zeros(1, 3)
+        self.wind_force, self.active_wind_force = zeros(1, 3), zeros(1, 3)
+        self.wind_timer, self.wind_gust_timer, self.wind_gust_cooldown = zeros(), zeros(), zeros()
+        self._hold, self._stable, self._duration = [zeros(dtype=torch.long) for _ in range(3)]
+        self._legacy_hold = zeros(dtype=torch.long)
+        self._strict_hold = zeros(dtype=torch.long)
+        self._strict_best = zeros(dtype=torch.long)
+        self._best_hold = zeros(dtype=torch.long)
+        self._burst_start = zeros(dtype=torch.long).fill_(-10000)
+        self._burst_center = zeros(3)
+        self._breaks = torch.zeros(8, device=self.device, dtype=torch.long)
+        self._recovering, self._ever = zeros(dtype=torch.bool), zeros(dtype=torch.bool)
+        self._phi, self._extra = zeros(), zeros(10)
+        self._x = zeros(3)
+        self._x[:, 0] = 1.0
+        self._episode = {
+            k: zeros()
+            for k in (
+                "arm",
+                "rotor_contact",
+                "rotor_proxy",
+                "ground",
+                "entries",
+                "recovered",
+                "unsafe_s",
+                "recovery_s",
+                "peak_n",
+                "impulse_ns",
+                "min_m",
+                "steps",
+                "near_ee_hit",
+            )
         }
-        # Add after self._episode_sums
-        self._success_status = torch.zeros(self.num_envs, dtype=torch.int8, device=self.device)
-
-        # Get specific body indices
-        # self._body_id = self._DroneRobot.find_bodies("MainBody")[0]
+        self._episode["min_m"].fill_(float("inf"))
+        self._terms = {}
+        self._started = None
+        self._capture_stats = torch.zeros(7, device=self.device)
+        self._first = zeros(3)
+        self._legacy_won = zeros(dtype=torch.bool)
+        self._totals = torch.zeros(7, device=self.device, dtype=torch.long)
+        self._flash = zeros(3)
+        self._flash_until = zeros(dtype=torch.long)
         self._body_id = self._DroneRobot.find_bodies("body")[0]
 
         # Cache the UR10 end-effector body index
@@ -144,42 +111,27 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
             "wrist_3_joint",
         ]
 
-        self._ur10_joint_ids, _ = self._finalUr10.find_joints(
-            ur10_joint_names,
-            preserve_order=True
-        )
+        self._ur10_joint_ids, _ = self._finalUr10.find_joints(ur10_joint_names, preserve_order=True)
 
         if len(self._ur10_joint_ids) != 6:
             raise RuntimeError("Expected six UR10 control joints.")
 
-        self._ur10_action_scale = torch.tensor(
-            self.cfg.ur10_action_scale,
-            dtype=torch.float32,
-            device=self.device
-        )
+        self._ur10_action_scale = torch.tensor(self.cfg.ur10_action_scale, dtype=torch.float32, device=self.device)
 
-        print("[CONTROL] UR10 joint order:", [
-            self._finalUr10.joint_names[i]
-            for i in self._ur10_joint_ids
-        ])
-
+        print("[CONTROL] UR10 joint order:", [self._finalUr10.joint_names[i] for i in self._ur10_joint_ids])
 
         if len(ee_body_ids) != 1:
-            raise RuntimeError(
-                "Expected exactly one UR10 ee_link body."
-            )
+            raise RuntimeError("Expected exactly one UR10 ee_link body.")
 
         self._ee_body_id = ee_body_ids[0]
-        
-        # Physically consistent scaling of the Crazyflie
+
         # Physically consistent scaling of the Crazyflie
         scale = self._DroneRobot.cfg.spawn.scale
         scale_factor = 1.0 if scale is None else float(scale[0])
 
         # Ensure uniform geometric scaling
-        if scale is not None:
-            if not all(abs(axis - scale_factor) < 1e-6 for axis in scale):
-                raise ValueError("Drone scaling must be uniform.")
+        if scale is not None and not all(abs(axis - scale_factor) < 1e-6 for axis in scale):
+            raise ValueError("Drone scaling must be uniform.")
 
         print(f"[PHYSICS] Drone scale factor: {scale_factor}")
 
@@ -188,81 +140,106 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
         masses = physx_view.get_masses().clone()
         inertias = physx_view.get_inertias().clone()
 
-        masses *= scale_factor ** 3
-        inertias *= scale_factor ** 5
+        masses *= scale_factor**3
+        inertias *= scale_factor**5
 
-        # Verify centre-of-mass offsets
-        print(
-            "[PHYSICS] Body COM poses:",
-            self._DroneRobot.root_physx_view.get_coms()[0]
-        )
-
-        # Verify relative body positions
-        body_positions = self._DroneRobot.data.body_pos_w[0]
-
-        relative_positions = body_positions - body_positions[0]
-
-        print(
-            "[PHYSICS] Relative body positions:",
-            relative_positions
-        )
-
-        print(
-            "[PHYSICS] Distance from main body:",
-            torch.linalg.vector_norm(relative_positions, dim=-1)
-        )
-
-        env_indices = torch.arange(
-            self.num_envs,
-            dtype=torch.int32,
-            device="cpu"
-        )
+        env_indices = torch.arange(self.num_envs, dtype=torch.int32, device="cpu")
 
         physx_view.set_masses(masses, env_indices)
         physx_view.set_inertias(inertias, env_indices)
-        
-        self._robot_mass = (self._DroneRobot.root_physx_view.get_masses()[0].sum()) 
-        
-        print("[PHYSICS] Drone total mass:", self._robot_mass.item(), "kg")
 
-        print(
-            "[PHYSICS] Body masses:",
-            self._DroneRobot.root_physx_view.get_masses()[0]
-        )
+        self._robot_mass = self._DroneRobot.root_physx_view.get_masses()[0].sum()
 
-        print(
-            "[PHYSICS] Body inertias:",
-            self._DroneRobot.root_physx_view.get_inertias()[0]
-        )
-
-        print("[PHYSICS] Body names:", self._DroneRobot.body_names)
-                
         self._gravity_magnitude = torch.tensor(self.sim.cfg.gravity, device=self.device).norm()
         self._robot_weight = (self._robot_mass * self._gravity_magnitude).item()
 
-        # add handle for debug visualization (this is set to a valid handle inside set_debug_vis)
-        self.set_debug_vis(self.cfg.debug_vis)
+        print(
+            f"[DroneCapture] mode={self.mode} obs={cfg.observation_space} mass={self._robot_mass.item():.4f} kg "
+            f"dt={self.step_dt:.6f} wind={cfg.enable_wind} virtual capture, all arm contacts forbidden"
+        )
+        self._drone_ids, _ = self._DroneRobot.find_bodies(
+            ["body", "m1_prop", "m2_prop", "m3_prop", "m4_prop"], preserve_order=True
+        )
+        self._names = self._chain[:-1]
+        self._link_ids = [self._finalUr10.body_names.index(name) for name in self._chain]
+        self._radii = torch.tensor(cfg.arm_proxy_radii, device=self.device, dtype=torch.float32)
+        self._sizes = torch.tensor(
+            [cfg.hull_radius] + [cfg.rotor_radius] * 4, device=self.device, dtype=torch.float32
+        )
+        print(f"[DroneCapture] Live link proxies: {self._names}, radii={cfg.arm_proxy_radii}", flush=True)
+        offsets = self._DroneRobot.data.body_link_pos_w[0, self._drone_ids]
+        self._spawn_sizes = (torch.linalg.vector_norm(offsets - offsets[:1], dim=1) + self._sizes).max().expand(5)
+        self._rotor_channels = [i for i, name in enumerate(self._reporting) if name != "body"]
+        for name in ("_rotor_channels", "_link_ids", "_drone_ids", "_ur10_joint_ids"):
+            setattr(self, name, torch.as_tensor(getattr(self, name), dtype=torch.long, device=self.device))
+        for sensor in self._arm_sensors + self._ground_sensors:
+            hist = sensor.data.force_matrix_w_history
+            if hist is None or hist.shape[:3] != (self.num_envs, cfg.decimation, 1) or hist.shape[3] == 0:
+                raise RuntimeError(f"Invalid contact history at {sensor.cfg.prim_path}")
+        print(
+            f"[DroneCapture] reporting {self._reporting}, {len(self._names)} hazardous links, "
+            f"{cfg.decimation} samples per step, ground filters={len(self._ground_sensors)}"
+        )
+        self.set_debug_vis(cfg.debug_vis and (self.sim.has_gui() or self.sim.has_rtx_sensors()))
 
     def _setup_scene(self):
         self._DroneRobot = Articulation(self.cfg.robotDrone)
-        self.scene.articulations["robotDrone"] = self._DroneRobot
         self._finalUr10 = Articulation(self.cfg.UR10_CFG)
+        self.scene.articulations["robotDrone"] = self._DroneRobot
         self.scene.articulations["UR10"] = self._finalUr10
-        
-
         self.cfg.terrain.num_envs = self.scene.cfg.num_envs
         self.cfg.terrain.env_spacing = self.scene.cfg.env_spacing
         self._terrain = self.cfg.terrain.class_type(self.cfg.terrain)
-        
-        # clone and replicate
+        stage = self.sim.get_initial_stage()
+        base = "/World/envs/env_0"
+        drone = inventory(stage, base + "/Robot")
+        arm = inventory(stage, base + "/UR10")
+        if not drone or not arm or not any(p.endswith("/body") for p in drone):
+            raise RuntimeError("Missing physical collision geometry. Inspect [DroneCapture asset] before training.")
+        self._chain = arm_chain(arm, self.cfg.arm_proxy_radii)
+        print("[DroneCapture scene] Inventory OK. Cloning environments with live link proxies.", flush=True)
         self.scene.clone_environments(copy_from_source=False)
-        # add lights
-        light_cfg = sim_utils.DomeLightCfg(intensity=2000.0, color=(0.75, 0.75, 0.75))
-        light_cfg.func("/World/Light", light_cfg)
+        if str(self.device) == "cpu":
+            self.scene.filter_collisions(global_prim_paths=[self.cfg.terrain.prim_path])
+        self._arm_sensors, self._ground_sensors, self._reporting = [], [], []
+
+        def pattern(path):
+            return path.replace(base + "/", "/World/envs/env_.*/", 1)
+
+        print("[DroneCapture scene] Clones created. Inspecting ground.", flush=True)
+        ground = [str(p.GetPath()) for p in walk(stage.GetPrimAtPath(self.cfg.terrain.prim_path)) if collision(p)]
+        if not ground:
+            raise RuntimeError("Ground collider missing. Inspect terrain before training.")
+        # One monitored rigid body per sensor. Keep ground and arm groups separate.
+        for path in drone:
+            label = path.split("/")[-1]
+            self._reporting.append(label)
+            for key, filters, group in (
+                ("arm", [pattern(x) for x in arm], self._arm_sensors),
+                ("floor", ground, self._ground_sensors),
+            ):
+                print(f"[DroneCapture scene] Registering {key} sensor on {label}: {filters}", flush=True)
+                sensor = ContactSensor(
+                    ContactSensorCfg(
+                        prim_path=pattern(path),
+                        filter_prim_paths_expr=filters,
+                        update_period=0.0,
+                        history_length=self.cfg.decimation,
+                    )
+                )
+                self.scene.sensors[f"drone_capture_{key}_{label}"] = sensor
+                group.append(sensor)
+        light = sim_utils.DomeLightCfg(intensity=2000.0, color=(0.75, 0.75, 0.75))
+        light.func("/World/Light", light)
+        print("[DroneCapture scene] Sensors registered. Starting PhysX.", flush=True)
 
     def _pre_physics_step(self, actions: torch.Tensor):
         # Clamp actions to [-1, 1]
-        self._actions = actions.clone().clamp(-1.0, 1.0)
+        self._actions = actions.clamp(-1.0, 1.0)
+        if self._started is None:
+            self._started = time.perf_counter()
+        self.extras["log"] = {}
+        self._in_step = True
         self._step_count += 1
 
         # ----------------------------------------------------------------------
@@ -276,759 +253,515 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
 
         # Map normalized actions to body-frame torques [N·m].
         # Actions are already clamped to [-1, 1].
-        self._moment[:, 0, :] = (
-            self.cfg.moment_scale * self._actions[:, 1:4]
-        )
-
-        # # TEMP sanity injection: add a small roll torque at the very start to check if body rotates
-        # if self._step_count < 50:
-        #     self._moment[:, 0, 0] += 0.5  # 0.5 N·m roll kick for debugging
+        self._moment[:, 0, :] = self.cfg.moment_scale * self._actions[:, 1:4]
 
         # ==========================================================
         # UR10 joint position control
         # ==========================================================
 
         # Default joint configuration
-        default_joint_pos = self._finalUr10.data.default_joint_pos[
-            :, self._ur10_joint_ids
-        ]
+        default_joint_pos = self._finalUr10.data.default_joint_pos[:, self._ur10_joint_ids]
 
         # Map normalized actions to offsets from the default pose
-        joint_target_pos = (
-            default_joint_pos
-            + self._actions[:, 4:] * self._ur10_action_scale
-        )
+        joint_target_pos = default_joint_pos + self._actions[:, 4:] * self._ur10_action_scale
 
         # Respect articulation soft joint position limits
-        joint_limits = self._finalUr10.data.soft_joint_pos_limits[
-            :, self._ur10_joint_ids, :
-        ]
+        joint_limits = self._finalUr10.data.soft_joint_pos_limits[:, self._ur10_joint_ids, :]
 
-        joint_target_pos = torch.clamp(
-            joint_target_pos,
-            min=joint_limits[..., 0],
-            max=joint_limits[..., 1]
-        )
+        joint_target_pos = torch.clamp(joint_target_pos, min=joint_limits[..., 0], max=joint_limits[..., 1])
 
         # Apply joint position targets
-        self._finalUr10.set_joint_position_target(
-            joint_target_pos,
-            joint_ids=self._ur10_joint_ids
-        )
-        
+        self._finalUr10.set_joint_position_target(joint_target_pos, joint_ids=self._ur10_joint_ids)
+
     def _apply_action(self):
-
-        # Physics timestep, not policy timestep
-        dt = self.cfg.sim.dt
-
         if self.cfg.enable_wind:
-
-            # ==========================================================
-            # Persistent wind
-            # ==========================================================
-
+            dt = self.cfg.sim.dt
             self.wind_timer -= dt
-            self.wind_cooldown -= dt
-
-            needs_new_wind = (
-                (self.wind_timer <= 0)
-                & (self.wind_cooldown <= 0)
+            change = self.wind_timer <= 0
+            dirs = torch.nn.functional.normalize(torch.randn_like(self.wind_force[:, 0, :2]), dim=-1)
+            mag = torch.empty_like(self.wind_timer).uniform_(self.cfg.lower_wind_scale, self.cfg.upper_wind_scale)
+            self.wind_force[:, 0, :2] = torch.where(
+                change[:, None], dirs * mag[:, None], self.wind_force[:, 0, :2]
             )
-
-            if needs_new_wind.any():
-
-                num_updates = needs_new_wind.sum().item()
-
-                new_dirs = torch.nn.functional.normalize(
-                    torch.randn(
-                        (num_updates, 2),
-                        device=self.device
-                    ),
-                    dim=1
-                )
-
-                new_strengths = torch.empty(
-                    num_updates,
-                    device=self.device
-                ).uniform_(
-                    self.cfg.lower_wind_scale,
-                    self.cfg.upper_wind_scale
-                )
-
-                self.wind_direction[needs_new_wind] = new_dirs
-                self.wind_strength[needs_new_wind] = new_strengths
-
-                self.wind_timer[needs_new_wind] = torch.empty(
-                    num_updates,
-                    device=self.device
-                ).uniform_(0.5, 1.5)
-
-                self.wind_cooldown[needs_new_wind] = torch.empty(
-                    num_updates,
-                    device=self.device
-                ).uniform_(1.0, 3.0)
-
-            # Steady wind force in world coordinates [N]
-            self.wind_force[:, 0, 0] = (
-                self.wind_direction[:, 0] * self.wind_strength
+            # Both original clocks run concurrently. Resampling waits for both.
+            duration = torch.maximum(
+                torch.empty_like(mag).uniform_(0.5, 1.5), torch.empty_like(mag).uniform_(1, 3)
             )
-
-            self.wind_force[:, 0, 1] = (
-                self.wind_direction[:, 1] * self.wind_strength
-            )
-
-            self.wind_force[:, 0, 2] = 0.0
-
-            # ==========================================================
-            # Wind gusts
-            # ==========================================================
-
+            self.wind_timer = torch.where(change, duration, self.wind_timer)
             self.wind_gust_timer -= dt
             self.wind_gust_cooldown -= dt
-
-            gust_end = self.wind_gust_timer <= 0
-            self.active_wind_force[gust_end] = 0.0
-
-            can_gust = (
-                (self.wind_gust_cooldown <= 0)
-                & (self.wind_gust_timer <= 0)
+            ended = self.wind_gust_timer <= 0
+            start = ended & (self.wind_gust_cooldown <= 0) & (torch.rand_like(mag) < 0.02)
+            gust = torch.nn.functional.normalize(torch.randn_like(self.active_wind_force), dim=-1)
+            gust *= torch.empty_like(mag).uniform_(0.1, 0.3)[:, None, None]
+            self.active_wind_force = torch.where(
+                start[:, None, None], gust, torch.where(ended[:, None, None], 0.0, self.active_wind_force)
             )
-
-            start_gust = (
-                torch.rand(self.num_envs, device=self.device) < 0.02
+            self.wind_gust_timer = torch.where(
+                start, torch.empty_like(mag).uniform_(0.15, 0.4), self.wind_gust_timer
             )
-
-            trigger_gust = can_gust & start_gust
-
-            if trigger_gust.any():
-
-                num_gusts = trigger_gust.sum().item()
-
-                gust_dirs = torch.nn.functional.normalize(
-                    torch.randn(
-                        (num_gusts, 1, 3),
-                        device=self.device
-                    ),
-                    dim=-1
-                )
-
-                gust_mags = torch.empty(
-                    (num_gusts, 1, 1),
-                    device=self.device
-                ).uniform_(0.1, 0.3)
-
-                self.active_wind_force[trigger_gust] = (
-                    gust_dirs * gust_mags
-                )
-
-                self.wind_gust_timer[trigger_gust] = torch.empty(
-                    num_gusts,
-                    device=self.device
-                ).uniform_(0.15, 0.4)
-
-                self.wind_gust_cooldown[trigger_gust] = torch.empty(
-                    num_gusts,
-                    device=self.device
-                ).uniform_(1.0, 3.0)
-
+            self.wind_gust_cooldown = torch.where(
+                start, torch.empty_like(mag).uniform_(1, 3), self.wind_gust_cooldown
+            )
+            force = (
+                self._thrust
+                + safety.inverse_rotate(
+                    self._DroneRobot.data.root_quat_w, (self.wind_force + self.active_wind_force)[:, 0]
+                )[:, None]
+            )
         else:
+            force = self._thrust
+        self._DroneRobot.set_external_force_and_torque(forces=force, torques=self._moment, body_ids=self._body_id)
 
-            # Disable all environmental wind disturbances
-            self.wind_force.zero_()
-            self.active_wind_force.zero_()
+    def _geometry(self, ids=slice(None)):
+        d = self._DroneRobot.data.body_link_state_w[ids]
+        a = self._finalUr10.data.body_link_state_w[ids]
+        chain = a[:, self._link_ids]
+        return safety.assess(
+            self.cfg,
+            d[:, self._drone_ids],
+            chain[:, :-1],
+            chain[:, 1:, :3],
+            self._radii,
+            self._sizes,
+            a[:, self._ee_body_id],
+            self._x[ids],
+        )
 
-        # ==============================================================
-        # Combine thrust and environmental forces
-        # ==============================================================
-
-        # Total wind force in world coordinates
-        wind_force_w = (
-            self.wind_force + self.active_wind_force
-        ).squeeze(1)
-
-        # Convert world-frame wind into the main body's local frame
-        body_quat_w = self._DroneRobot.data.body_quat_w[
-            :, self._body_id[0], :
+    def _get_observations(self):
+        d, a = self._DroneRobot.data, self._finalUr10.data
+        if self._pending is not None:
+            ids = self._pending
+            reset = self._geometry(ids)
+            self._phi[ids] = safety.potential(self.cfg, reset)
+            self._extra[ids] = safety.features(
+                reset, d.root_quat_w[ids], self._hold[ids], self._magnet_required_steps
+            )
+            self._pending = None
+        rel = safety.inverse_rotate(d.root_quat_w, a.body_link_pos_w[:, self._ee_body_id] - d.root_pos_w)
+        # Keep the original 27 features in order. Gusts remain unobserved disturbances.
+        parts = [
+            d.root_lin_vel_b,
+            d.root_ang_vel_b,
+            d.projected_gravity_b,
+            rel,
+            a.joint_pos,
+            a.joint_vel,
+            self.wind_force[:, 0],
         ]
+        if self.cfg.observation_space == 37:
+            parts.append(self._extra)
+        return {"policy": torch.cat(parts, dim=-1)}
 
-        wind_force_b = quat_apply_inverse(
-            body_quat_w,
-            wind_force_w
-        ).unsqueeze(1)
-
-        # Both thrust and wind are now in body coordinates
-        combined_forces = self._thrust + wind_force_b
-
-        # Apply forces and torques to all environments
-        self._DroneRobot.set_external_force_and_torque(
-            forces=combined_forces,
-            torques=self._moment,
-            body_ids=self._body_id
+    def _contacts(self, group):
+        return safety.contact_summary(
+            [sensor.data.force_matrix_w_history for sensor in group], self.physics_dt, self.cfg.contact_threshold_n
         )
 
-    def _update_end_effector_state(self):
-        """Update the target from the current simulation state."""
-
-        self._desired_pos_w[:] = (
-            self._finalUr10.data.body_pos_w[
-                :, self._ee_body_id, :
-            ]
+    def _get_dones(self):
+        # DirectRLEnv increments common_step_counter, calls dones then rewards, then resets.
+        if self._processed == self.common_step_counter:
+            return self._done_masks
+        c = self.cfg
+        s = self._snapshot = self._geometry()
+        flags, peak, impulse = self._contacts(self._arm_sensors)
+        hit = flags.any(1)
+        floor = self._contacts(self._ground_sensors)[0].any(1)
+        local = self._DroneRobot.data.root_pos_w - self._terrain.env_origins
+        out = (
+            (local[:, 0].abs() > c.flight_x_limit)
+            | (local[:, 1].abs() > c.flight_y_limit)
+            | (local[:, 2] < c.flight_z_min)
+            | (local[:, 2] > c.flight_z_max)
         )
-
-    def _get_observations(self) -> dict:
-
-        # Synchronize target with current simulation state
-        self._update_end_effector_state()
-
-
-        # Get the desired position in world space
-        desired_pos_b, _ = subtract_frame_transforms(
-            self._DroneRobot.data.root_state_w[:, :3], self._DroneRobot.data.root_state_w[:, 3:7], self._desired_pos_w
+        crash = out | floor
+        limit = self.episode_length_buf >= self.max_episode_length
+        before = self._hold
+        self._hold, code = safety.transition(c, s, self._hold, self._magnet_required_steps, hit, crash, limit)
+        s.locked = self._hold >= self._magnet_required_steps
+        s.charging = (self._hold > 0) & ~s.locked
+        self._best_hold = torch.maximum(self._best_hold, self._hold)
+        if c.strict_input or self._show_grid:
+            strict = (
+                (s.distance < 0.25)
+                & (s.speed < 0.75)
+                & (s.alignment > 0.90)
+                & (s.up[:, 2] > 0.70)
+                & (s.height > 0)
+                & (s.gap > 0)
+                & ~hit
+                & ~crash
+            )
+            self._strict_hold = torch.where(strict, self._strict_hold + 1, 0)
+            self._strict_best = torch.maximum(self._strict_best, self._strict_hold)
+        if self._show_grid:
+            broken = (before > 0) & (self._hold == 0)
+            self._breaks += (
+                broken[:, None]
+                & torch.stack(
+                    (
+                        s.distance >= c.capture_radius,
+                        s.speed >= c.capture_speed,
+                        s.alignment <= c.capture_cos,
+                        s.up[:, 2] <= c.plate_cos,
+                        s.height <= 0,
+                        s.gap <= 0,
+                        hit,
+                        crash,
+                    ),
+                    1,
+                )
+            ).sum(0)
+        # Monitoring deliberately keeps legacy capture separate from clean capture.
+        legacy = (
+            (s.distance < c.magnet_condition_distance)
+            & (s.speed < c.magnet_max_relative_speed)
+            & (s.alignment > c.alignment_threshold)
         )
-
-        # UR10 joint state 
-        joint_pos = self._finalUr10.data.joint_pos
-        joint_vel = self._finalUr10.data.joint_vel
-
-        # Get the wind as part of the observation
-        wind_forces = self.wind_force[:, 0, :].squeeze(1)  # shape [num_envs, 3]
-
-        
-
-        obs = torch.cat(
-            [
-                self._DroneRobot.data.root_lin_vel_b,        #(3,)
-                self._DroneRobot.data.root_ang_vel_b,        #(3,)
-                self._DroneRobot.data.projected_gravity_b,   #(3,)
-                desired_pos_b,                          #(3,)
-
-                # add the joint state of the UR10 arm
-                joint_pos,                              #(6,)
-                joint_vel,                              #(6,)
-
-                # add the wind forces
-                wind_forces,                            #(3,)
-
-            ],
-            dim=-1,
+        self._legacy_hold = torch.where(legacy, self._legacy_hold + 1, 0)
+        self._legacy_won |= self._legacy_hold >= self._old_steps
+        first = (self._hold >= self._magnet_required_steps) & ~self._ever
+        self._first = torch.where(
+            first[:, None],
+            torch.stack((self.episode_length_buf * self.step_dt, s.distance, s.speed), dim=1),
+            self._first,
         )
-        observations = {"policy": obs}
-
-        return observations #this step is neccesary as its the model input
-
-    def _get_rewards(self) -> torch.Tensor:
-
-        # Synchronize target with current simulation state
-        self._update_end_effector_state()
-
-        # Squared velocity magnitudes
-        lin_vel = torch.sum(
-            torch.square(self._DroneRobot.data.root_lin_vel_b),
-            dim=1
+        self._ever |= s.locked
+        if self._visuals is not None:
+            self._burst_start = torch.where(
+                hit | crash, -10000, torch.where(first, self._step_count, self._burst_start)
+            )
+            self._burst_center = torch.where(first[:, None], s.ee, self._burst_center)
+        if self.mode == "monitor":
+            code = torch.where(out, -1, torch.where(limit, 2, 0))
+        elif self.mode != "progress":
+            # Dense ablations preserve episode length and keep paying for sustained holds.
+            code = torch.where(code == 1, torch.where(limit, 2, 0), code)
+        self._code = code
+        s.hit, s.crash, s.floor = hit, crash, floor
+        danger = s.under | (s.gap < c.critical)
+        clear = ~s.under & (s.gap >= c.recovery_exit)
+        self._recovering, self._stable, self._duration, entered, recovered = safety.recovery(
+            self._recovering,
+            self._stable,
+            self._duration,
+            danger & ~hit & ~crash,
+            clear,
+            hit | crash,
+            self._stable_steps,
         )
-
-        ang_vel = torch.sum(
-            torch.square(self._DroneRobot.data.root_ang_vel_b),
-            dim=1
+        e = self._episode
+        for key, f in (
+            ("arm", hit),
+            ("ground", floor),
+            ("rotor_proxy", s.rotor_overlap),
+            ("near_ee_hit", hit & (s.distance < c.capture_radius)),
+            ("rotor_contact", flags[:, self._rotor_channels].any(1)),
+        ):
+            torch.maximum(e[key], f.float(), out=e[key])
+        e["entries"] += entered
+        e["recovered"] += recovered
+        e["recovery_s"] += recovered * self._duration * self.step_dt
+        e["unsafe_s"] += danger * self.step_dt
+        e["steps"] += 1
+        e["impulse_ns"] += impulse
+        e["peak_n"] = torch.maximum(e["peak_n"], peak)
+        e["min_m"] = torch.minimum(e["min_m"], s.gap)
+        self._extra = safety.features(
+            s,
+            self._DroneRobot.data.root_quat_w,
+            self._strict_hold if c.strict_input else self._hold,
+            self._old_steps if c.strict_input else self._magnet_required_steps,
         )
+        if self._visuals is not None:
+            self._flash = torch.where(hit[:, None], s.surface, self._flash)
+            self._flash_until = torch.where(hit, self._step_count + 20, self._flash_until)
+        s.recovering = self._recovering
+        self._processed = self.common_step_counter
+        self._done_masks = ((code < 0) | (code == 1), code == 2)
+        return self._done_masks
 
-        # Current drone and end-effector positions
-        drone_pos = self._DroneRobot.data.root_pos_w
-        ee_pos = self._desired_pos_w
-
-        # Current drone and end-effector orientations
-        drone_quat = self._DroneRobot.data.root_quat_w
-
-        ee_quat = self._finalUr10.data.body_quat_w[
-            :, self._ee_body_id, :
-        ]
-
-        # Distance between synchronized positions
-        distance_to_goal = torch.linalg.vector_norm(
-            ee_pos - drone_pos,
-            dim=1
-        )
-
-        distance_to_goal_mapped = (
-            1 - torch.tanh(distance_to_goal / 0.8)
-        )
-
-        # --- Smooth landing reward (close + slow) ---
-        is_close = distance_to_goal < 0.25
-        # Compare velocities at the same link origins used for distance.
-        drone_vel_w = self._DroneRobot.data.root_link_lin_vel_w
-        ee_vel_w = self._finalUr10.data.body_link_lin_vel_w[:, self._ee_body_id, :]
-        relative_speed = torch.linalg.vector_norm(drone_vel_w - ee_vel_w, dim=1)
-        is_slow = relative_speed < self.cfg.smooth_max_relative_speed
-        smooth_landing = (is_close & is_slow).float() 
-
-        
-        # Drone's "up" vector (assume Z-axis in drone local frame)
-        drone_up = quat_apply(drone_quat, torch.tensor([0.0, 0.0, 1.0], device=self.device).expand(self.num_envs, 3))
-
-        # Arm's X-axis (used as "up" reference)
-        ee_up = quat_apply(ee_quat, torch.tensor([1.0, 0.0, 0.0], device=self.device).expand(self.num_envs, 3))
-        
-        # Require that the drone is close AND moving faster than X m/s
-        proximity = (distance_to_goal < 0.25) #& (lin_vel > 5.0)).float()
-        
-        # Compute alignment (dot product should be close to 1 if aligned)
-        # I want to also make sure that the drone only gets rewarded with the alignment only when the drone is close. 
-        # This is to avoid the drone getting rewarded/ punnished for being aligned with the arm even if the arm is not correctly pointing.
-        # This is done by checking the approach zone and the alignment condition
-        #checking_for_alignment = (distance_to_goal < self.cfg.approach_zone)
-
-        alignment = torch.sum(drone_up * ee_up, dim=1)  # cosine similarity [-1, 1]
-        aligned_enough = alignment > self.cfg.alignment_threshold          # ~23° alignment cone (arccos(0.92) ≈ 23°)
-
-
-        magnet_condition_raw = (
-            (distance_to_goal < self.cfg.magnet_condition_distance)
-            & (relative_speed < self.cfg.magnet_max_relative_speed)
-            & aligned_enough
-        )
-
-        # --- UPDATE MAGNET COUNTER ---
-        self._magnet_condition_counter = torch.where(
-            magnet_condition_raw,
-            self._magnet_condition_counter + 1,
-            torch.zeros_like(self._magnet_condition_counter)
-        )
-
-        # --- FINAL MAGNET CONDITION ---
-        magnet_condition = self._magnet_condition_counter >= self._magnet_required_steps
-
-        # --- MAGNET REWARD ---
-        magnet_reward = magnet_condition.float() * self.cfg.magnet_reward * self.step_dt
-
-        # --- WINNING CONDITION ---
-        self._winning_condition |= magnet_condition
-
-        # --- Time-based shaping (inverse of time taken) ---
-        time_shaping = (1.0 - (self.episode_length_buf / self.max_episode_length)) 
-
-    
-        # --- Orientation reward: keep UR10 ee_link pointing up ---
-        # UR10 X-axis should align with world Z-axis [0, 0, 1]
-
-        
-        # Try all three local axes to see which one we actually want pointing up
-        local_x = torch.tensor([1, 0, 0], device=ee_quat.device, dtype=ee_quat.dtype).expand(ee_quat.shape[0], 3)
-        local_y = torch.tensor([0, 1, 0], device=ee_quat.device, dtype=ee_quat.dtype).expand(ee_quat.shape[0], 3)
-        local_z = torch.tensor([0, 0, 1], device=ee_quat.device, dtype=ee_quat.dtype).expand(ee_quat.shape[0], 3)
-        
-        # Transform all three axes to world space
-        world_x = quat_apply(ee_quat, local_x)
-        world_y = quat_apply(ee_quat, local_y)
-        world_z = quat_apply(ee_quat, local_z)
-        
-        # Store these for debug visualization
-        self._ee_local_axes_in_world = [world_x, world_y, world_z]
-        
-        # Use X-axis for alignment as that seems to be the one that should point upward
-        #up_vector = world_x
-
-        # === Added code today 15/05/2025 ===
-        #up_vector = world_z
-        #up_vector = world_y
-        up_vector = world_x
-        # === End of added code ===
-        
-        # Measure alignment with world Z [0,0,1] - this gives a value between -1 and 1
-        z_alignment = up_vector[:, 2]
-  
-        # Log the actual alignment values for debugging
-        self._ee_alignment = z_alignment
-        # Scale the reward
-        orientation_reward = z_alignment * self.cfg.orientation_reward_scale
-        
-        # Log the actual alignment values for debugging
-        self._ee_alignment = z_alignment
-
-        # === Added code today 15/05/2025 ===
-
-        # Apply failure penalty using the same condition
-        # as episode termination
-        died = self._get_failure_condition()
-
-        died_penalty = died.float() * self.cfg.died_penalty
-
-        # === End of added code ===
-
-        # === Wrist joint elevation reward ===
-        z_threshold = 1.1  # Minimum height in world Z
-
-        # Get Z positions of the wrist links
-        wrist_1_z = self._finalUr10.data.body_pos_w[:, self._finalUr10.find_bodies("wrist_1_link")[0], 2]
-        wrist_2_z = self._finalUr10.data.body_pos_w[:, self._finalUr10.find_bodies("wrist_2_link")[0], 2]
-        wrist_3_z = self._finalUr10.data.body_pos_w[:, self._finalUr10.find_bodies("wrist_3_link")[0], 2]
-
-        # Check if each wrist is above the threshold
-        wrist_1_above = (wrist_1_z > z_threshold).float()
-        wrist_2_above = (wrist_2_z > z_threshold).float()
-        wrist_3_above = (wrist_3_z > z_threshold).float()
-
-        # Compute the average score
-        wrist_height_score = (wrist_1_above + wrist_2_above + wrist_3_above) / 3.0
-
-        # Count how many wrists are above/below threshold
-        wrist_above = (wrist_1_z > z_threshold).float() + (wrist_2_z > z_threshold).float() + (wrist_3_z > z_threshold).float()
-        wrist_below = 3.0 - wrist_above  # max is 3
-
-        # Reward for each wrist above, penalty for each wrist below
-        wrist_reward = (
-            wrist_above * self.cfg.wrist_height_reward_scale
-            - wrist_below * self.cfg.wrist_height_penalty_scale
-        ) * self.step_dt
-
-        # Scale the reward
-        wrist_reward = (wrist_height_score * self.cfg.wrist_height_reward_scale * self.step_dt).squeeze(-1)
-
-        # Compute mask for being in approach zone
-        in_approach_zone = distance_to_goal < self.cfg.approach_zone  
-
-        # Only reward alignment if the drone is in the approach zone
-        alignment_reward = (
-            alignment * self.cfg.alignment_reward * self.step_dt
-        ) * in_approach_zone.float()
-        # If not in approach zone, set alignment reward to 0
-
-        # Magnet reward
-        #magnet_reward = magnet_condition.float() * self.cfg.magnet_reward * self.step_dt
-
-        # A smooth approach can occur without a sustained capture.
-        self._episode_success_flags |= (is_close & is_slow)
-
-        rewards = {
-            "lin_vel": lin_vel * self.cfg.lin_vel_reward_scale * self.step_dt,
-            "ang_vel": ang_vel * self.cfg.ang_vel_reward_scale * self.step_dt,
-            "distance_to_goal": distance_to_goal_mapped * self.cfg.distance_to_goal_reward_scale * self.step_dt,
-            "smooth_landing": smooth_landing * self.cfg.smooth_landing_bonus * self.step_dt,
-            "proximity": proximity * self.cfg.proximity_bonus * self.step_dt,
-            "time_shaping": time_shaping * self.cfg.time_bonus_scale * self.step_dt,
-            "orientation_reward": orientation_reward * self.step_dt, # this is for the ur10 arm
-            "magnet_reward": magnet_reward,
-            "alignment_reward": alignment_reward, # this is for the drone alignment with the arm's end-effector
-
-
-
-            # === Added code today 15/05/2025 ===
-            "died_penalty": died_penalty ,
-            # === End of added code ===   
-            "wrist_height_reward": wrist_reward           
-        }
-
-        reward = torch.sum(torch.stack(list(rewards.values())), dim=0)
-
-        # Logging
-        for key, value in rewards.items():
-            self._episode_sums[key] += value
-
-        if self._show_grid and self._step_count % self._grid_interval == 0:
-            self._print_capture_grid(distance_to_goal, relative_speed, aligned_enough, reward, died)
-
+    def _get_rewards(self):
+        s, c, dt = self._snapshot, self.cfg, self.step_dt
+        d = self._DroneRobot.data
+        spin2 = d.root_ang_vel_b.square().sum(-1)
+        if self.mode == "progress":
+            terms = safety.shaped_reward(c, s, self._code, self._phi, spin2, dt)
+        else:
+            close = s.distance < 0.25
+            directional = self.mode in ("direction", "hybrid")
+            eligible = ((s.height > 0) & (s.gap > 0)) if directional else torch.ones_like(close)
+            held = s.locked if directional else self._legacy_hold >= self._old_steps
+            terms = {
+                "lin_vel": dt * c.lin_vel_reward_scale * d.root_lin_vel_b.square().sum(-1),
+                "ang_vel": dt * c.ang_vel_reward_scale * spin2,
+                "distance": dt * c.distance_to_goal_reward_scale * (1 - torch.tanh(s.distance / 0.8)),
+                "smooth": dt
+                * c.smooth_landing_bonus
+                * (close & eligible & (s.speed < c.smooth_max_relative_speed)),
+                "proximity": dt * c.proximity_bonus * (close & eligible),
+                "time": dt * c.time_bonus_scale * (1 - self.episode_length_buf / self.max_episode_length),
+                "orientation": dt * c.orientation_reward_scale * s.up[:, 2],
+                "alignment": dt * c.alignment_reward * s.alignment * (s.distance < c.approach_zone),
+                "magnet": dt * c.magnet_reward * held,
+            }
+            if self.mode in ("clearance", "direction", "hybrid"):
+                costs = safety.costs(c, s, dt)
+                terms["clearance"] = costs["clearance"]
+                if directional:
+                    terms["exclusion"] = costs["exclusion"]
+                if self.mode == "hybrid":
+                    terms["closing"] = costs["closing"]
+            if self.mode != "monitor":
+                terms = {k: v.masked_fill(self._code < 0, 0) for k, v in terms.items()}
+            terms["event"] = torch.where(
+                self._code == -2, c.arm_penalty, torch.where(self._code == -1, c.died_penalty, 0.0)
+            )
+        self._phi = safety.potential(c, s)
+        if not self._terms:
+            self._terms = {k: torch.zeros_like(v) for k, v in terms.items()}
+        for name, value in terms.items():
+            self._terms[name] += value
+        reward = torch.stack(tuple(terms.values())).sum(0)
+        if self._show_grid and self._step_count % c.grid_interval == 0:
+            self._print_capture_grid(reward)
         return reward
 
-    def _print_capture_grid(self, distance, speed, aligned, reward, failed):
-        """Show pre-reset state. Totals include resets through the previous step."""
-        n = min(self.num_envs, self._grid_limit)
-        if not n:
-            return
-        fields = (distance, speed, aligned, self._magnet_condition_counter,
-                  self._winning_condition, reward, failed)
-        rows = torch.stack([x[:n].float() for x in fields], dim=1).cpu().tolist()
-        captured, approach, boundary, timeout = self._grid_totals.tolist()
-        total = captured + approach + boundary + timeout
-        width = shutil.get_terminal_size(fallback=(120, 30)).columns
-        cols = min(n, self._grid_columns, max(1, (width - 2) // 24))
-        required = self._magnet_required_steps
-        cells = []
-        for i, (dist, vel, ok, count, won, score, out) in enumerate(rows):
-            streak = int(count)
-            if out:
-                state = "OUT"
-            elif streak >= required:
-                state = "HELD"
-            elif streak:
-                state = "HOLD"
-            else:
-                state = "FLY"
-            # Star remains visible even if the drone leaves after capture.
-            cells.append((
-                f" {i:02d} {state:<4}{'*' if won else ' '} {min(streak, required):3d}/{required:<3d} ",
-                f" {dist:5.2f}m {vel:5.2f}m/s",
-                f" Align {'Y' if ok else 'N'}  R {score:+7.2f}",
-            ))
-        rule = "+" + ("-" * 23 + "+") * cols
-        lines = [f"[SVS step {self._step_count}] Showing {n}/{self.num_envs}  * captured this episode",
-                 f"Completed {total}  Capture {captured}  Approach {approach}  Out {boundary}  Timeout {timeout}", rule]
-        for start in range(0, n, cols):
-            group = cells[start:start + cols]
-            group += [("", "", "")] * (cols - len(group))
-            for line in zip(*group):
-                lines.append("|" + "|".join(f"{part:<23.23}" for part in line) + "|")
-            lines.append(rule)
-        print("\n" + "\n".join(lines), flush=True)
-
-    def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
-
-        # Episode time limit
-        time_out = (
-            self.episode_length_buf >= self.max_episode_length - 1
-        )
-
-        # Operational boundary violation
-        died = self._get_failure_condition()
-
-        return died, time_out
-
-    def _get_failure_condition(self) -> torch.Tensor:
-        """Determine whether the drone has left its operational volume."""
-
-        # Drone position relative to its environment origin
-        local_pos = (
-            self._DroneRobot.data.root_pos_w
-            - self._terrain.env_origins
-        )
-
-        # Horizontal boundaries
-        x_out_of_bounds = (
-            torch.abs(local_pos[:, 0]) > self.cfg.flight_x_limit
-        )
-
-        y_out_of_bounds = (
-            torch.abs(local_pos[:, 1]) > self.cfg.flight_y_limit
-        )
-
-        # Vertical boundaries
-        z_out_of_bounds = (
-            (local_pos[:, 2] < self.cfg.flight_z_min)
-            | (local_pos[:, 2] > self.cfg.flight_z_max)
-        )
-
-        # Combined failure condition
-        died = (
-            x_out_of_bounds
-            | y_out_of_bounds
-            | z_out_of_bounds
-        )
-
-        return died
-
-    def _reset_idx(self, env_ids: torch.Tensor | None):
-        if env_ids is None or len(env_ids) == self.num_envs:
-            env_ids = self._DroneRobot._ALL_INDICES
-
-        # === Added code today 15/05/2025 ===
-        # === Randomize goal position for the selected envs ===
-        base_local_goal = torch.tensor([1.0, -1.0, 1.0], device=self.device)  # (3,)
-        random_offset = torch.empty((len(env_ids), 3), device=self.device).uniform_(-0.4, 0.4)
-        goal_pos_w = self._terrain.env_origins[env_ids] + base_local_goal + random_offset
-        # self.goal_pos[env_ids] = goal_pos_w
-        # self._desired_pos_w[env_ids] = goal_pos_w  # if you're using this elsewhere in reward computation
-        # === End of added code ===
-
-        # Logging
-        final_distance_to_goal = torch.linalg.norm(
-            self._desired_pos_w[env_ids] - self._DroneRobot.data.root_pos_w[env_ids], dim=1
-        ).mean()
-        extras = dict()
-        for key in self._episode_sums.keys():
-            episodic_sum_avg = torch.mean(self._episode_sums[key][env_ids])
-            extras["Episode_Reward/" + key] = episodic_sum_avg / self.max_episode_length_s
-            self._episode_sums[key][env_ids] = 0.0
-        self.extras["log"] = dict()
-        self.extras["log"].update(extras)
-        extras = dict()
-        extras["Episode_Termination/died"] = torch.count_nonzero(self.reset_terminated[env_ids]).item()
-        extras["Episode_Termination/time_out"] = torch.count_nonzero(self.reset_time_outs[env_ids]).item()
-        extras["Metrics/final_distance_to_goal"] = final_distance_to_goal.item()
-        self.extras["log"].update(extras)
-
-        # Record capture independently of any later boundary failure.
-        captured = self._winning_condition[env_ids]
-        failed = self.reset_terminated[env_ids]
-        timed_out = self.reset_time_outs[env_ids]
-        approached = self._episode_success_flags[env_ids]
-        self.extras["log"]["Episode_Success/ever_captured"] = captured.sum().item()
-
-        # Exclusive outcome priority: boundary failure > capture > approach > timeout.
-        self._success_status[env_ids] = 0
-        self._success_status[env_ids[timed_out]] = -2
-        self._success_status[env_ids[approached]] = 1
-        self._success_status[env_ids[captured]] = 2
-        self._success_status[env_ids[failed]] = -1
+    def _log(self, ids):
+        e = {k: v[ids] for k, v in self._episode.items()}
+        code = self._code[ids]
+        win = self._ever[ids] & (code > 0) & (e["arm"] == 0) & (e["ground"] == 0)
         if self._show_grid:
-            # Exclude initial and manual resets, count each completed episode once.
-            finished = failed | timed_out
-            outcome = self._success_status[env_ids]
-            self._grid_totals += torch.stack([
-                ((outcome == code) & finished).sum() for code in (2, 1, -1, -2)
-            ])
-
-        # Reset capture tracking for the next episode
-        self._episode_success_flags[env_ids] = False
-        self._episode_failure_flags[env_ids] = False
-        self._winning_condition[env_ids] = False
-        self._magnet_active[env_ids] = False
-        self._magnet_condition_counter[env_ids] = 0
-        # Reset environmental disturbance state
-        self.wind_force[env_ids] = 0.0
-        self.active_wind_force[env_ids] = 0.0
-
-        self.wind_timer[env_ids] = 0.0
-        self.wind_cooldown[env_ids] = 0.0
-
-        self.wind_gust_timer[env_ids] = 0.0
-        self.wind_gust_cooldown[env_ids] = 0.0
-        # === Log total success/failure counts ===
-        success_count = torch.sum(self._success_status[env_ids] == 1).item()
-        magnet_was_success_count = torch.sum(self._success_status[env_ids] == 2).item()
-        crash_count = torch.sum(self._success_status[env_ids] == -1).item()
-        timeout_count = torch.sum(self._success_status[env_ids] == -2).item()
-
-        self.extras["log"]["Episode_Success/success"] = success_count
-        self.extras["log"]["Episode_Success/magnet"] = magnet_was_success_count
-        self.extras["log"]["Episode_Success/crash"] = crash_count
-        self.extras["log"]["Episode_Success/timeout"] = timeout_count
-
-        # Reset the robotDrone 
-        self._DroneRobot.reset(env_ids)
-        # Reset the UR10 arm
-        self._finalUr10.reset(env_ids)
-
-        super()._reset_idx(env_ids)
-        if len(env_ids) == self.num_envs:
-            # Spread out the resets to avoid spikes in training when many environments reset at a similar time
-            self.episode_length_buf = torch.randint_like(self.episode_length_buf, high=int(self.max_episode_length))
-
-        self._actions[env_ids] = 0.0
-
-       
-        # -----------------------------
-        # Randomize robotDrone initial position
-        # -----------------------------
-        joint_pos = self._DroneRobot.data.default_joint_pos[env_ids]
-        joint_vel = self._DroneRobot.data.default_joint_vel[env_ids]
-        default_root_state = self._DroneRobot.data.default_root_state[env_ids]
-        default_root_state[:, :3] += self._terrain.env_origins[env_ids]
-        default_root_state[:, 0] += torch.zeros(len(env_ids)).uniform_(-1.5, 1.5).to(default_root_state.device)  # X
-        default_root_state[:, 1] += torch.zeros(len(env_ids)).uniform_(-1.5, 1.5).to(default_root_state.device)  # Y
-        default_root_state[:, 2] += torch.zeros(len(env_ids)).uniform_(0.0, 0.5).to(default_root_state.device)   # Z
-
-        self._DroneRobot.write_root_pose_to_sim(default_root_state[:, :7], env_ids)
-        self._DroneRobot.write_root_velocity_to_sim(default_root_state[:, 7:], env_ids)
-        self._DroneRobot.write_joint_state_to_sim(joint_pos, joint_vel, None, env_ids)
-
-        # -----------------------------
-        # Randomize UR10 initial position
-        # -----------------------------
-        joint_pos = self._finalUr10.data.default_joint_pos[env_ids]
-        joint_vel = self._finalUr10.data.default_joint_vel[env_ids]
-        default_root_state = self._finalUr10.data.default_root_state[env_ids]
-        default_root_state[:, :3] += self._terrain.env_origins[env_ids]
-        default_root_state[:, 0] += torch.zeros(len(env_ids)).uniform_(-0.2, 0.2).to(default_root_state.device)  # X
-        default_root_state[:, 1] += torch.zeros(len(env_ids)).uniform_(-0.2, 0.2).to(default_root_state.device)  # Y
-
-        self._finalUr10.write_root_pose_to_sim(default_root_state[:, :7], env_ids)
-        self._finalUr10.write_root_velocity_to_sim(default_root_state[:, 7:], env_ids)
-        self._finalUr10.write_joint_state_to_sim(joint_pos, joint_vel, None, env_ids)
-        # Synchronize actuator targets with the reset joint pose
-        self._finalUr10.set_joint_position_target(
-            joint_pos,
-            env_ids=env_ids
+            summary = (
+                torch.stack((ids.long(), self._best_hold[ids], self._strict_best[ids], win.long(), code.long()), 1)
+                .cpu()
+                .tolist()
+            )
+            for idx, best, old, clean, outcome in summary:
+                print(
+                    f"[DroneCapture episode] step={self._step_count} env={idx} best={best}/{self._magnet_required_steps} v1.1_best={old}/{self._old_steps} clean={clean} code={outcome}",
+                    flush=True,
+                )
+        arm = e["arm"].bool()
+        other = ~arm & ((code < 0) | e["ground"].bool())
+        timeout = ~arm & ~other & ~win
+        self._totals += torch.stack(
+            [x.long().sum() for x in (win, arm, other, timeout, e["entries"], e["recovered"], self._ever[ids])]
         )
-        
-    def _set_debug_vis_impl(self, debug_vis: bool):
-            # create markers if necessary for the first tome
-            if debug_vis:
-                if not hasattr(self, "goal_pos_visualizer"):
-                    marker_cfg = CUBOID_MARKER_CFG.copy()
-                    marker_cfg.markers["cuboid"].size = (0.05, 0.05, 0.05)
-                    # -- goal pose
-                    marker_cfg.prim_path = "/Visuals/Command/goal_position"
-                    self.goal_pos_visualizer = VisualizationMarkers(marker_cfg)
-                    
-                # Add frame marker for end effector
-                if not hasattr(self, "ee_frame_visualizer"):
-                    frame_marker_cfg = VisualizationMarkersCfg(
-                        prim_path="/Visuals/EndEffector/frame",
-                        markers={
-                            "frame": sim_utils.UsdFileCfg(
-                                usd_path=f"{ISAAC_NUCLEUS_DIR}/Props/UIElements/frame_prim.usd",
-                                scale=(0.05, 0.05, 0.05),
-                            )
-                        }
-                    )
-                    self.ee_frame_visualizer = VisualizationMarkers(frame_marker_cfg)
-                    
-                # set their visibility to true
-                self.goal_pos_visualizer.set_visibility(True)
-                if hasattr(self, "ee_frame_visualizer"):
-                    self.ee_frame_visualizer.set_visibility(True)
-            else:
-                if hasattr(self, "goal_pos_visualizer"):
-                    self.goal_pos_visualizer.set_visibility(False)
-                if hasattr(self, "ee_frame_visualizer"):
-                    self.ee_frame_visualizer.set_visibility(False)
+        w, a, b, t, attempts, good, ever = self._totals.unbind()
+        count = (w + a + b + t).clamp_min(1)
+        self._capture_stats[:3] += (self._first[ids] * win[:, None]).sum(0)
+        self._capture_stats[3] += e["recovery_s"].sum()
+        self._capture_stats[4] += (e["recovered"] > 0).sum()
+        self._capture_stats[5] += (win & (e["recovered"] > 0)).sum()
+        self._capture_stats[6] += self._legacy_won[ids].sum()
+        elapsed = max(time.perf_counter() - self._started, 0.001)
+        log = {
+            "Performance/env_steps_per_second": self.num_envs * self._step_count / elapsed,
+            "Task/time_to_capture_s": self._capture_stats[0] / w.clamp_min(1),
+            "Task/capture_distance_m": self._capture_stats[1] / w.clamp_min(1),
+            "Task/capture_relative_speed": self._capture_stats[2] / w.clamp_min(1),
+            "Task/legacy_hold_rate": self._capture_stats[6] / count,
+            "Task/completed": count.float(),
+            "Task/capture_rate": w / count,
+            "Task/best_hold_s": self._best_hold[ids].float().mean() * self.step_dt,
+            "Task/timeout_no_capture": t / count,
+            "Task/ever_held": ever / count,
+            "Task/other_failure_rate": b / count,
+            "Safety/arm_collision_rate": a / count,
+            "Recovery/success_rate": good / attempts.clamp_min(1),
+            "Recovery/entries_per_episode": attempts / count,
+            "Recovery/duration_s": self._capture_stats[3] / good.clamp_min(1),
+            "Recovery/capture_after_recovery": self._capture_stats[5] / self._capture_stats[4].clamp_min(1),
+            "Task/episode_s": e["steps"].mean() * self.step_dt,
+            "Task/final_distance_m": self._snapshot.distance[ids].mean(),
+        }
+        if str(self.device).startswith("cuda"):
+            log["Performance/torch_peak_MiB"] = torch.cuda.max_memory_allocated(self.device) / 2**20
+        for key in (
+            "rotor_contact",
+            "rotor_proxy",
+            "ground",
+            "unsafe_s",
+            "peak_n",
+            "impulse_ns",
+            "min_m",
+            "near_ee_hit",
+        ):
+            log["Safety/" + key] = e[key].mean()
+        for key, value in self._terms.items():
+            log["Episode_Reward/" + key] = value[ids].mean()
+            value[ids] = 0
+        # skrl 1.4.3 only accepts scalar tensors. Copy one packed sample rather
+        # than triggering separate CUDA synchronisations for each logged term.
+        device_keys = [k for k, v in log.items() if isinstance(v, torch.Tensor)]
+        values = torch.stack([log[k] for k in device_keys]).detach().cpu()
+        for k, v in log.items():
+            if k not in device_keys:
+                log[k] = torch.tensor(v)
+        log.update(zip(device_keys, values.unbind()))
+        self.extras["log"] = log
+
+    def _reset_idx(self, env_ids):
+        ids = self._DroneRobot._ALL_INDICES if env_ids is None else env_ids
+        if getattr(self, "_in_step", False):
+            self._log(ids)
+        else:
+            self.extras["log"] = {}
+            for value in self._terms.values():
+                value[ids] = 0
+        super()._reset_idx(ids)
+        self._pending = ids
+        for value in (
+            self._first,
+            self._legacy_won,
+            self._hold,
+            self._legacy_hold,
+            self._strict_hold,
+            self._strict_best,
+            self._best_hold,
+            self._stable,
+            self._duration,
+            self._ever,
+            self._recovering,
+            self._actions,
+            self.wind_force,
+            self.active_wind_force,
+            self.wind_timer,
+            self.wind_gust_timer,
+            self.wind_gust_cooldown,
+            *self._episode.values(),
+        ):
+            value[ids] = 0
+        self._episode["min_m"][ids] = float("inf")
+        origins = self._terrain.env_origins[ids]
+        arm, drone = self._finalUr10, self._DroneRobot
+        ar = arm.data.default_root_state[ids].clone()
+        ar[:, :3] += origins
+        ar[:, :2] += torch.empty_like(ar[:, :2]).uniform_(-0.2, 0.2)
+        arm.write_root_pose_to_sim(ar[:, :7], ids)
+        arm.write_root_velocity_to_sim(ar[:, 7:], ids)
+        q = arm.data.default_joint_pos[ids]
+        arm.write_joint_state_to_sim(q, arm.data.default_joint_vel[ids], None, ids)
+        arm.set_joint_position_target(q, env_ids=ids)
+        dr = drone.data.default_root_state[ids].clone()
+        dr[:, :3] += origins
+        # Pick first clear candidate. Last option is a well-separated corner.
+        poses = arm.data.body_link_pose_w[ids][:, self._link_ids]
+        a, b = poses[:, :-1, :3], poses[:, 1:, :3]
+        offsets = torch.rand((len(ids), 5, 3), device=self.device)
+        offsets[..., :2] = 3 * offsets[..., :2] - 1.5
+        offsets[..., 2] *= 0.5
+        offsets[:, -1, :2] = 1.5
+        # Emergency fallback above the UR10 reach, within the operational envelope.
+        offsets[:, -1, 2] = 3.0
+        candidates = dr[:, None, :3] + offsets
+        g = safety.closest(candidates, a, b, self._radii, self._spawn_sizes)[0].amin(-1)
+        valid = g > self.cfg.spawn_margin
+        chosen = torch.where(valid.any(1), valid.int().argmax(1), g.argmax(1))
+        dr[:, :3] = candidates.gather(1, chosen[:, None, None].expand(-1, 1, 3)).squeeze(1)
+        drone.write_root_pose_to_sim(dr[:, :7], ids)
+        drone.write_root_velocity_to_sim(dr[:, 7:], ids)
+        drone.write_joint_state_to_sim(
+            drone.data.default_joint_pos[ids], drone.data.default_joint_vel[ids], None, ids
+        )
+
+    def reset(self, seed=None, options=None):
+        self._in_step = False
+        return super().reset(seed=seed, options=options)
+
+    def _set_debug_vis_impl(self, debug_vis):
+        if debug_vis and self._visuals is None:
+            from .arm_drone_visuals import SafetyView
+
+            self._visuals = SafetyView(self.cfg, self.device)
+        if self._visuals is not None:
+            self._visuals.visible(debug_vis)
 
     def _debug_vis_callback(self, event):
-        # update the markers
-        self.goal_pos_visualizer.visualize(self._desired_pos_w)
-        # === Wind arrow visualization ===
-        drone_pos = self._DroneRobot.data.root_pos_w[:, :3]
-        active_vecs = self.active_wind_force[:, 0, :]  # [N, 3]
-        constant_wind_vecs = self.wind_force[:, 0, :]  # [N, 3]
-        wind_vecs = active_vecs + constant_wind_vecs  # [N, 3]
-        # Normalize direction for orientation
-        wind_dirs = torch.nn.functional.normalize(wind_vecs, dim=1)
-        arrow_length = 0.4
-        arrow_tip = drone_pos + wind_dirs * arrow_length
+        if self._visuals is not None and self._snapshot is not None:
+            self._visuals.draw(self)
 
-        # Orientation (yaw around Z-axis)
-        yaw_angles = torch.atan2(wind_dirs[:, 1], wind_dirs[:, 0])
-        z_axis = torch.tensor([0.0, 0.0, 1.0], device=self.device).expand(self.num_envs, -1)
-        arrow_orientations = quat_from_angle_axis(yaw_angles, z_axis)
-
-        # === Compute wind color ===
-        # Norm of each force vector (N)
-        wind_mags = torch.norm(wind_vecs, dim=-1)
-
-        # Normalize for coloring: 0 N → blue, 1.0+ N → red
-        normed = wind_mags.clamp(0.0, 1.0)
-
-        # Map to RGB: blue → yellow → red
-        # We'll use a 3-point linear interpolation
-        # 0.0  → light blue:  (0.2, 0.6, 1.0)
-        # 0.5  → yellow:      (1.0, 1.0, 0.0)
-        # 1.0+ → red:         (1.0, 0.0, 0.0)
-        colors = torch.zeros((self.num_envs, 3), device=self.device)
-
-        # Between blue and yellow
-        low_mask = normed < 0.5
-        t_low = normed[low_mask] * 2.0  # map to [0, 1]
-        colors[low_mask] = (
-            (1.0 - t_low).unsqueeze(-1) * torch.tensor([0.2, 0.6, 1.0], device=self.device)
-            + t_low.unsqueeze(-1) * torch.tensor([1.0, 1.0, 0.0], device=self.device)
+    def _print_capture_grid(self, reward):
+        c, s = self.cfg, self._snapshot
+        n = min(c.grid_limit, self.num_envs)
+        cols = max(1, min(n, c.grid_columns, (shutil.get_terminal_size((120, 32)).columns - 2) // 27))
+        rows = (
+            torch.stack(
+                [
+                    x[:n].float()
+                    for x in (
+                        s.distance,
+                        s.speed,
+                        s.gap,
+                        s.closing,
+                        s.nearest,
+                        s.height,
+                        s.alignment,
+                        self._hold,
+                        self._ever,
+                        self._recovering,
+                        s.hit,
+                        s.crash,
+                        s.predicted,
+                        reward,
+                    )
+                ],
+                1,
+            )
+            .cpu()
+            .tolist()
         )
-
-        # Between yellow and red
-        high_mask = normed >= 0.5
-        t_high = (normed[high_mask] - 0.5) * 2.0  # map to [0, 1]
-        colors[high_mask] = (
-            (1.0 - t_high).unsqueeze(-1) * torch.tensor([1.0, 1.0, 0.0], device=self.device)
-            + t_high.unsqueeze(-1) * torch.tensor([1.0, 0.0, 0.0], device=self.device)
+        win, arm, crash, timeout, entered, recovered, ever = self._totals.tolist()
+        total = win + arm + crash + timeout
+        rate = win / max(total, 1)
+        lines = [
+            f"[DroneCapture {self.mode} step {self._step_count}] {n}/{self.num_envs}  completed {total}  clean {win} ({rate:.1%})",
+            f"ARM {arm}  OUT {crash}  TIME {timeout}  recovered {recovered}/{entered}  ever held {ever}",
+        ]
+        lines.append(
+            "Hold breaks (overlap possible) "
+            + " ".join(
+                f"{key}={value}"
+                for key, value in zip(
+                    ("distance", "speed", "alignment", "plate", "side", "gap", "arm", "crash"),
+                    self._breaks.tolist(),
+                )
+            )
         )
-
-        # === Visualize ===
-        self.wind_markers.visualize(
-            drone_pos, arrow_orientations, colors
-        ) 
-        # Update end effector frame marker
-        if hasattr(self, "ee_frame_visualizer"):
-            ee_indices = self._finalUr10.find_bodies("ee_link")
-            if len(ee_indices) > 0:
-                ee_pos = self._finalUr10.data.body_pos_w[:, ee_indices[0], :].squeeze(1)  # Remove extra dimension
-                ee_quat = self._finalUr10.data.body_quat_w[:, ee_indices[0], :].squeeze(1)  # Remove extra dimension
-                self.ee_frame_visualizer.visualize(ee_pos, ee_quat)
-                
+        rule = "+" + ("-" * 26 + "+") * cols
+        lines.append(rule)
+        cells = []
+        for i, (dist, speed, gap, close, link, h, dot, streak, won, recovering, hit, fail, pred, rew) in enumerate(
+            rows
+        ):
+            state = (
+                "ARM"
+                if hit
+                else "OUT"
+                if fail
+                else "HELD"
+                if streak >= self._magnet_required_steps
+                else "RECOVER"
+                if recovering
+                else "WARN"
+                if pred < c.warning
+                else "HOLD"
+                if streak
+                else "FLY"
+            )
+            cells.append(
+                (
+                    f" {i:02} {state:<7}{'*' if won else ' '} {min(int(streak), self._magnet_required_steps):3}/{self._magnet_required_steps}",
+                    f" d{dist:5.2f}m  rel{speed:5.2f}m/s",
+                    f" gap{gap:+5.2f}m  in{close:5.2f}m/s",
+                    f" {self._names[int(link)][:15]:15} {'TOP' if h > 0 else 'BELOW'}",
+                    f" dot{dot:+5.2f} R{rew:+8.2f}",
+                )
+            )
+        for start in range(0, n, cols):
+            group = cells[start : start + cols]
+            group += [("",) * 5] * (cols - len(group))
+            lines.extend("|" + "|".join(f"{p:<26.26}" for p in row) + "|" for row in zip(*group))
+            lines.append(rule)
+        print("\n" + "\n".join(lines), flush=True)

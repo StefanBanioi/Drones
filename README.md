@@ -1,3 +1,30 @@
+# DroneCapture
+
+Can a quadcopter and a moving robotic arm learn to coordinate a capture?
+
+In this Isaac Lab simulation, one PPO policy controls the drone and a UR10 arm.
+The drone approaches the end-effector from above, matches its motion and holds
+position while avoiding collisions with the arm. Capture is virtual.
+
+**[Training, playback and evaluation guide](docs/DroneCapture.md)** ·
+[Environment](source/isaaclab_tasks/isaaclab_tasks/direct/arm_drone_communication/) ·
+[Optional launcher](tools/drone_capture/drone_capture.py)
+
+## Run a trained policy
+
+With Isaac Sim 5.1, Isaac Lab 2.3.1 and the project task configured, run this
+from the repository root in your activated environment. Replace the checkpoint
+path with a compatible 37-input DroneCapture v1.2 hybrid PPO checkpoint.
+
+```powershell
+python scripts/reinforcement_learning/skrl/play.py --task Isaac-Arm-Drone-Communication-Direct-v0 --algorithm PPO --num_envs 20 --checkpoint "C:\path\to\best_agent.pt"
+```
+
+This branch establishes a simulation baseline for studying hardware-induced
+latency. The current task runs without injected delay.
+
+---
+
 ![Isaac Lab](docs/source/_static/isaaclab.jpg)
 
 ---
