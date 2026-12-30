@@ -53,6 +53,11 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
         def zeros(*shape, dtype=torch.float):
             return torch.zeros((self.num_envs, *shape), device=self.device, dtype=dtype)
 
+        # Each completed episode enters the window once, including startup failures.
+        self._window = torch.zeros((4096, 5), device=self.device)
+        self._cursor = self._filled = 0
+        self._window_sum = torch.zeros(5, device=self.device)
+        self._primed = False
         self._actions = zeros(10)
         self._thrust, self._moment = zeros(1, 3), zeros(1, 3)
         self.wind_force, self.active_wind_force = zeros(1, 3), zeros(1, 3)
@@ -195,7 +200,9 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
         drone = inventory(stage, base + "/Robot")
         arm = inventory(stage, base + "/UR10")
         if not drone or not arm or not any(p.endswith("/body") for p in drone):
-            raise RuntimeError("Missing physical collision geometry. Inspect [DroneCapture asset] before training.")
+            raise RuntimeError(
+                "Missing physical collision geometry. Inspect [DroneCapture asset] before training."
+            )
         self._chain = arm_chain(arm, self.cfg.arm_proxy_radii)
         print("[DroneCapture scene] Inventory OK. Cloning environments with live link proxies.", flush=True)
         self.scene.clone_environments(copy_from_source=False)
@@ -351,7 +358,21 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
         ]
         if self.cfg.observation_space == 37:
             parts.append(self._extra)
-        return {"policy": torch.cat(parts, dim=-1)}
+        obs = torch.cat(parts, dim=-1)
+        return {"policy": obs}
+
+
+    def _recent_rates(self, samples):
+        size = len(self._window)
+        samples = samples[-size:]
+        n = len(samples)
+        # Unique indices even for simultaneous resets exceeding the window.
+        idx = (torch.arange(n, device=self.device) + self._cursor) % size
+        self._window_sum += samples.sum(0) - self._window[idx].sum(0)
+        self._window[idx] = samples
+        self._cursor = (self._cursor + n) % size
+        self._filled = min(size, self._filled + n)
+        return self._window_sum / max(self._filled, 1)
 
     def _contacts(self, group):
         return safety.contact_summary(
@@ -545,6 +566,7 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
         arm = e["arm"].bool()
         other = ~arm & ((code < 0) | e["ground"].bool())
         timeout = ~arm & ~other & ~win
+        recent = self._recent_rates(torch.stack((win, arm, other, e["entries"], e["recovered"]), 1).float())
         self._totals += torch.stack(
             [x.long().sum() for x in (win, arm, other, timeout, e["entries"], e["recovered"], self._ever[ids])]
         )
@@ -563,6 +585,11 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
             "Task/capture_relative_speed": self._capture_stats[2] / w.clamp_min(1),
             "Task/legacy_hold_rate": self._capture_stats[6] / count,
             "Task/completed": count.float(),
+            "Rolling/capture_rate": recent[0],
+            "Rolling/arm_collision_rate": recent[1],
+            "Rolling/other_failure_rate": recent[2],
+            "Rolling/recovery_success_rate": self._window_sum[4] / self._window_sum[3].clamp_min(1),
+            "Rolling/episodes": float(self._filled),
             "Task/capture_rate": w / count,
             "Task/best_hold_s": self._best_hold[ids].float().mean() * self.step_dt,
             "Task/timeout_no_capture": t / count,
@@ -668,6 +695,30 @@ class ArmDroneCommunicationEnv(DirectRLEnv):
 
     def reset(self, seed=None, options=None):
         self._in_step = False
+        # Prime once after the mass/inertia update, outside the RL episode.
+        # Individual environment resets must never advance the shared simulation.
+        if not self._primed:
+            drone, arm = self._DroneRobot, self._finalUr10
+            ids = drone._ALL_INDICES
+            # Stage above the arm. No policy, wind, reward, episode ticks or RNG draws.
+            pose = drone.data.default_root_state.clone()
+            pose[:, :3] = self._terrain.env_origins
+            pose[:, 2] += 3.0
+            pose[:, 7:] = 0.0
+            drone.write_root_pose_to_sim(pose[:, :7], ids)
+            drone.write_root_velocity_to_sim(pose[:, 7:], ids)
+            drone.set_external_force_and_torque(
+                forces=torch.zeros_like(self._thrust), torques=torch.zeros_like(self._moment),
+                body_ids=self._body_id,
+            )
+            arm.set_joint_position_target(arm.data.default_joint_pos, env_ids=ids)
+            self.sim.forward()
+            for _ in range(2):
+                self.scene.write_data_to_sim()
+                self.sim.step(render=False)
+                self.scene.update(dt=self.physics_dt)
+            self._primed = True
+            print("[DroneCapture] Warm-up complete (2 physics ticks)", flush=True)
         return super().reset(seed=seed, options=options)
 
     def _set_debug_vis_impl(self, debug_vis):
