@@ -1,0 +1,23 @@
+{
+  "run": "20270101-193348-330954",
+  "policy": "C",
+  "type": "train",
+  "status": "completed",
+  "mode": "hybrid",
+  "wind": false,
+  "obs": 37,
+  "git_head": "0411942b2bd1fd448e16d615e3a0fcf2961c01c8",
+  "dirty_checkout": true,
+  "seed": 123,
+  "steps": 14400,
+  "envs": 4000,
+  "rollouts": 32,
+  "training_delay_steps": [
+    0,
+    1,
+    2,
+    3,
+    6
+  ],
+  "checkpoint": "logs/skrl/Arm_Drone_Communication/2027-01-01_19-34-17_ppo_torch/checkpoints/best_agent.pt"
+}

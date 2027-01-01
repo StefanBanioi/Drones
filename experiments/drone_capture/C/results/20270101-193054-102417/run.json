@@ -1,0 +1,11 @@
+{
+  "run": "20270101-193054-102417",
+  "policy": "C",
+  "type": "train",
+  "status": "incomplete",
+  "mode": "hybrid",
+  "wind": false,
+  "obs": 37,
+  "git_head": "0411942b2bd1fd448e16d615e3a0fcf2961c01c8",
+  "dirty_checkout": true
+}

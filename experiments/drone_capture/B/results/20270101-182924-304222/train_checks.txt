@@ -1,0 +1,4 @@
+[DroneCapture] mode=hybrid obs=37 mass=0.7614 kg dt=0.016667 wind=False virtual capture, all arm contacts forbidden
+0%|          | 0/14400 [00:00<?, ?it/s][Policy B] ACTIVE delay=2 steps, 10 commands
+Training time: 1455.81 seconds
+[DroneCapture runner] train exit=0 (0x00000000) verified=True

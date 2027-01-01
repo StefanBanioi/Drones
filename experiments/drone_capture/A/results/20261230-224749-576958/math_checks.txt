@@ -1,0 +1,7 @@
+PASS cpu x 1 geometry, moving arm, capture, collision, recovery, reset priorities
+PASS cpu x 20 geometry, moving arm, capture, collision, recovery, reset priorities
+PASS cpu x 4000 geometry, moving arm, capture, collision, recovery, reset priorities
+PASS cuda:0 x 1 geometry, moving arm, capture, collision, recovery, reset priorities
+PASS cuda:0 x 20 geometry, moving arm, capture, collision, recovery, reset priorities
+PASS cuda:0 x 4000 geometry, moving arm, capture, collision, recovery, reset priorities
+[DroneCapture runner] math exit=0 (0x00000000) verified=True

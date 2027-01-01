@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+*.log
+*.zip
+*.pt
+*.pth
+*.mp4
+!**/results/
+!**/results/*/
+!**/results/*/run.json
+!**/results/*/summary.csv
+!**/results/*/episodes.csv
+!**/results/*/skrl_ppo_cfg.yaml
+!**/results/*/*_checks.txt
+replay/results/

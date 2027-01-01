@@ -1,0 +1,18 @@
+[DroneCapture] mode=hybrid obs=37 mass=0.7614 kg dt=0.016667 wind=False virtual capture, all arm contacts forbidden
+[delay] seed=101 steps=0 capture=97.0% arm=3.0%
+[delay] seed=101 steps=1 capture=99.0% arm=1.0%
+[delay] seed=101 steps=2 capture=100.0% arm=0.0%
+[delay] seed=101 steps=3 capture=0.0% arm=78.0%
+[delay] seed=101 steps=6 capture=0.0% arm=30.0%
+[delay] seed=202 steps=0 capture=100.0% arm=0.0%
+[delay] seed=202 steps=1 capture=100.0% arm=0.0%
+[delay] seed=202 steps=2 capture=100.0% arm=0.0%
+[delay] seed=202 steps=3 capture=0.0% arm=89.0%
+[delay] seed=202 steps=6 capture=0.0% arm=24.0%
+[delay] seed=303 steps=0 capture=98.0% arm=2.0%
+[delay] seed=303 steps=1 capture=98.0% arm=2.0%
+[delay] seed=303 steps=2 capture=98.0% arm=2.0%
+[delay] seed=303 steps=3 capture=0.0% arm=89.0%
+[delay] seed=303 steps=6 capture=0.0% arm=24.0%
+[DC RESULT] PASS
+[DroneCapture runner] evaluation exit=0 (0x00000000) verified=True

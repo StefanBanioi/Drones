@@ -1,0 +1,15 @@
+{
+  "run": "20270101-182924-304222",
+  "policy": "B",
+  "training_delay_steps": 2,
+  "input_profile": "tuned",
+  "mode": "hybrid",
+  "obs": 37,
+  "wind": false,
+  "seed": 123,
+  "steps": 14400,
+  "envs": 4000,
+  "rollouts": 32,
+  "checkpoint": "logs/skrl/Arm_Drone_Communication/2027-01-01_18-30-02_ppo_torch/checkpoints/best_agent.pt",
+  "status": "completed"
+}
